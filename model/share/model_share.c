@@ -108,6 +108,8 @@ double _averaged_rate(np_t np, gl_t *gl, char* id, double rate){
   long id_map,cntfluid,cntchem;
   double newrate;
   bool FOUND;
+  /* with averaged rates off, the rate is returned unchanged without looking for its id */
+  if (gl->AVERAGEDRATES==AVERAGEDRATES_OFF) return(rate);
   FOUND=FALSE;
   id_map=0; //to avoid compiler warning
   cntfluid=0;

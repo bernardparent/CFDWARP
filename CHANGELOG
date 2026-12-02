@@ -7,6 +7,15 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 02a
+  * with AVERAGEDRATES_OFF, the id of an averaged rate is no longer looked up, since the rate is
+    returned unchanged; a misspelled id is thus caught only when the averaged rates are not off;
+    with wafer3D.wrp, _Epotential and _NH3_Plasma_32s on 89x89x35 nodes and 16 threads,
+    UpdateFluid() is 1.09 times faster
+  * in /model/share/model_share.c
+    - in _averaged_rate(), with AVERAGEDRATES_OFF, the rate is returned unchanged without
+      looking for its id
+
 2026 NOV 13a
   * in _Navier-Stokes_plasma, _Favre-Reynolds_plasma and _drift-diffusion, the mobility and the
     other per-node species properties are found once per node or interface before the species
