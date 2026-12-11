@@ -19,7 +19,11 @@ makeps:
 makepdf:
 	( exec ps2pdf13 report.ps report.pdf )
 
+# make clean also runs make clean in every species folder (N2, ...: a subfolder with a Makefile)
+SPECIES=$(patsubst %/Makefile,%,$(wildcard */Makefile))
+
 clean:
+	( for s in $(SPECIES); do ( cd $$s && $(MAKE) clean ); done )
 	( rm -f report.dvi )
 	( rm -f report.ps )
 	( rm -f report.pdf ) 

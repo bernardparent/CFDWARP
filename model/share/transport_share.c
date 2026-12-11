@@ -526,49 +526,19 @@ void find_nuk_from_Dij(spec_t rhok, spec2_t Dij, spec_t nuk){
 
 
 static double _mueN_N2(double Te){
-  double mueN_N2;  
-  /* 
-  Data in log-log coordinates. 
-  Obtained with BOLSIG+ using Morgan LXCat cross-sections 
-  and experimental data from
-  Grigoriev, I. S. and Meilikhov, E. Z., Handbook of Physical Quantities, CRC, Boca Raton, Florida, 1997 
-  */
-
   /* log K */
-  double Te_control[] = 
-  { 
-    5.70378247465620,
-    6.00674317023720,
-    7.52656892402778,
-    9.05804529503584,
-    9.28657969532927,
-    9.69562262447425,
-    10.0010042738634,
-    10.7942349131424,
-    11.3595487221077,
-    13.1074773005257,
-    14.4872723773202
+  double Te_control[] =
+  {
+    5.703731, 7.001842, 8.832874, 9.071692, 10.29036, 14.16957,  16.1181
   };
-  /* log m^-1 V^-1 s^-1*/
-  double mueN_control[] = 
-  { 
-    58.8996283915835,
-    58.6143994480998,
-    57.2079523809124,
-    56.0504995922214,
-    55.8498288967592,
-    55.4608930906023,
-    55.2620422318571,
-    55.2281751623455,
-    55.0864976593422,
-    54.4855134423581,
-    54.2677899585132
+  /* log m^-1 V^-1 s^-1 */
+  double mueN_control[] =
+  {
+    58.88847, 57.49435, 55.99045, 55.54077, 55.25745, 54.25689, 54.33939
   };
-  
   int N = sizeof(Te_control)/sizeof(Te_control[0]);
-  Te=min(Te_control[N-1],max(log( Te ),Te_control[0]));
-  mueN_N2 = EXM_f_from_monotonespline(N, Te_control, mueN_control, Te);
-  return(exp( mueN_N2 ));
+  Te = min(Te_control[N-1], max(log(Te), Te_control[0]));
+  return(exp(EXM_f_from_monotonespline(N, Te_control, mueN_control, Te)));
 }
 
 static double _mueN_O2(double Te){

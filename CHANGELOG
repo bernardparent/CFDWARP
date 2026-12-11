@@ -7,6 +7,45 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 10a
+  * new N2 electron swarm splines found with bolsigminus (BOLSIG+), as functions of Te: E/N,
+    Te(E/N), mueN, and the new energy loss fraction to vibration zetav and electron inelastic
+    energy loss rate Le (net of superelastics); their documentation and the scripts that make
+    them are in model/thermo/doc/N2 (make there writes splines.c, report.pdf with the figures
+    and the knot table, and the five figures as stand-alone pdf files; make clean there or in
+    model/thermo/doc removes what make writes)
+  * in model/thermo/doc/
+    - deleted electronimpact.tex and electronimpact_figs/: the old electron-impact
+      documentation, not used anymore (the .patch deletes electronimpact.tex;
+      electronimpact_figs/ holds 37 PNGs and must be deleted by hand)
+  * in /model/thermo/_generic/electronimpact.c
+    - added _zetav_from_Te_N2(): N2 energy loss fraction to vibration as a function of Te
+    - added _Le_from_Te_N2(): N2 electron inelastic energy loss rate (W m3) as a function of Te
+    - added _zetavk_from_Te(): energy loss fraction to vibration of species spec
+      (the N2 value for every species for now)
+    - added _Lek_from_Te(): electron inelastic energy loss rate of species spec (the N2
+      value for every species for now)
+    - in _EoverN_from_Te_N2(), new spline from the bolsigminus runs (14 knots)
+    - in _Te_from_EoverN_N2(), new spline from the bolsigminus runs (11 knots)
+  * in /model/thermo/_generic/electronimpact.h
+    - added the prototypes of the two new species routines of electronimpact.c (zetav, Le)
+    - removed four prototypes of routines defined nowhere (_EoverN_from_Nk_Te,
+      _Te_from_Nk_EoverN, _fk_from_Tv, _QeN2vib_from_rhok_T_Tv_Te)
+  * in /model/thermo/_thermo.h
+    - added the prototypes of the species routines of electronimpact.c for Te from E/N and
+      for the new zetav and Le, so that other modules can call them
+    - moved the prototypes of the electron energy loss and electron-impact routines from
+      under nitrogen vibration energy to under electron energy
+  * in /model/share/transport_share.c
+    - in _mueN_N2(), new spline from the bolsigminus runs (7 knots)
+  * in /model/thermo/doc/report.tex
+    - removed the input of electronimpact.tex
+  * in /model/thermo/doc/Makefile
+    - make clean also runs make clean in every species subdirectory (N2, ...)
+  * /model/thermo/doc/N2/ (new directory): bolsigminus.txt, cross_sections.txt,
+    experimental_data.txt, requirements.txt, runs.py, Makefile, README and report.tex
+
+
 2026 DEC 02a
   * with AVERAGEDRATES_OFF, the id of an averaged rate is no longer looked up, since the rate is
     returned unchanged; a misspelled id is thus caught only when the averaged rates are not off;

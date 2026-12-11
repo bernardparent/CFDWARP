@@ -1,0 +1,24 @@
+% N2 electron swarm splines: the figure (page 1) and the knot table (page 2).  Built by make (needs
+% report_EoverN.pdf ... report_Le.pdf (the figures without legend), report_legend.pdf, errors.tex
+% and knots.tex, all written by plots.py and deleted by make once report.pdf is built).
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=0.6in]{geometry}
+\usepackage{graphicx}
+\usepackage{subfigure}
+\usepackage{booktabs}
+\usepackage{threeparttable}
+\pagestyle{empty}
+\begin{document}
+\input{errors.tex}%
+\begin{figure}[p]
+\centering
+\subfigure[]{\includegraphics{report_EoverN.pdf}}\hfill
+\subfigure[]{\includegraphics{report_Te.pdf}}\\
+\subfigure[]{\includegraphics{report_mueN.pdf}}\hfill
+\subfigure[]{\includegraphics{report_zetav.pdf}}\\
+\subfigure[]{\includegraphics{report_Le.pdf}}\hfill
+\parbox[b][2.7in][c]{2.7in}{\centering\includegraphics{report_legend.pdf}}
+\caption{$\rm N_2$ electron swarm splines (make writes them as C routines in splines.c; Table 1 gives their knots): (a) $E^\star(T_{\rm e})$, (b) $T_{\rm e}(E^\star)$, (c) $\mu_{\rm e}^\star N$, (d) $\zeta_{\rm v}$ and (e) $L_{\rm e}$, the net inelastic energy loss ($\zeta_{\rm v}L_{\rm e}$ goes to vibration). BOLSIG+ runs (bolsigminus.txt, cross\_sections.txt), splines and spline error (lower panels). Maximum spline errors: \NtwoErrEoverN\%, \NtwoErrTe\%, \NtwoErrmueN\%, \NtwoErrzetav\% and \NtwoErrLe\%. Drift-tube data at 293 to 300~K (Dutton, Heidelberg, IST-Lisbon and LAPLACE databases, experimental\_data.txt) are placed at $T_{\rm e}$ through the runs.}
+\end{figure}
+\input{knots.tex}%
+\end{document}

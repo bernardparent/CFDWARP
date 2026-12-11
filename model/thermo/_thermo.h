@@ -496,6 +496,26 @@ double _dee_dTe_from_Te(double Te);
 
 double _he_from_Te(double Te);
 
+double _zetae_from_Te(double Te);
+
+double _dzetae_dTe_from_Te(double Te);
+
+double _ionizationpot(long spec);
+
+double _EoverN_from_rhok_Te(spec_t rhok, double Te);
+
+double _Te_from_rhok_EoverN(spec_t rhok, double EoverN);
+
+double _EoverNk_from_Te(long spec, double Te);
+
+double _EoverNk_from_Te_chieminus(long spec, double Te, double chieminus);
+
+double _Tek_from_EoverN(long spec, double EoverN);
+
+double _zetavk_from_Te(long spec, double Te);
+
+double _Lek_from_Te(long spec, double Te);
+
 
 /* vibrational energy (vibration.c) */
 
@@ -541,22 +561,9 @@ double _ev_from_w_Tv(int VIBDISTTYPE, spec_t w, double Tv);
 void find_vibdist(gl_t *gl, int VIBDISTTYPE, spec_t Nk, double T, double ev, double devdt, vibdist_t *vibdist);
 
 /* nitrogen vibration energy */
+
 double _zetav_from_Te_Parent2024(double Te);
 
-double _zetae_from_Te(double Te);
-
-double _dzetae_dTe_from_Te(double Te);
-
-
-double _ionizationpot(long spec);
-
-double _EoverN_from_rhok_Te(spec_t rhok, double Te);
-
-double _Te_from_rhok_EoverN(spec_t rhok, double EoverN);
-
-double _EoverNk_from_Te(long spec, double Te);
-
-double _EoverNk_from_Te_chieminus(long spec, double Te, double chieminus);
 
 
 #endif /* _THERMO_H */
