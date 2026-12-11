@@ -7,6 +7,14 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 11a
+  * with DISTMPI, a run with nodes paired by Link() in Bdry() no longer stops when NDEBUG is
+    defined or when an EM field is solved; the result is unchanged
+  * in /cycle/share/cycle_share.c
+    - in update_linked_nodes() (DISTMPI version), the node number is always sent with each
+      linked node, not only when NDEBUG is not defined, and numlinkmusclvars is reset and
+      update_linked_nodes_2() called only with TYPELEVEL_FLUID or TYPELEVEL_FLUID_WORK
+
 2026 DEC 10a
   * new N2 electron swarm splines found with bolsigminus (BOLSIG+), as functions of Te: E/N,
     Te(E/N), mueN, and the new energy loss fraction to vibration zetav and electron inelastic

@@ -486,9 +486,11 @@ void update_linked_nodes(np_t *np, gl_t *gl, int TYPELEVEL){
   MPI_Buffer_attach( buffer, buffersize );
 
 
-  for_ijk(zone,is,js,ks,ie,je,ke){
+  if (TYPELEVEL==TYPELEVEL_FLUID_WORK || TYPELEVEL==TYPELEVEL_FLUID){
+    for_ijk(zone,is,js,ks,ie,je,ke){
         np[_ai(gl,i,j,k)].numlinkmusclvars=0;
-  }  
+    }
+  }
 
   /* first send the packets */
   cntsend=0;
@@ -577,10 +579,8 @@ void update_linked_nodes(np_t *np, gl_t *gl, int TYPELEVEL){
         sendvars=(double *)realloc(sendvars,(numsendvars+2*numvars)*sizeof(double));
         for (flux=0; flux<numvars; flux++) sendvars[numsendvars+flux]=sendnode[cntsend].vars[flux];
         numsendvars+=numvars;
-#ifndef NDEBUG
         sendvars[numsendvars]=(double)mod(sendnode[cntsend].l,DOUBLE_INT_MAX);
         numsendvars++;
-#endif
         sendnode[cntsend].SENT=TRUE;
       }
     }
@@ -673,7 +673,7 @@ void update_linked_nodes(np_t *np, gl_t *gl, int TYPELEVEL){
   free(recvproc);
   free(sendvars);
 
-  update_linked_nodes_2(np, gl, TYPELEVEL);
+  if (TYPELEVEL==TYPELEVEL_FLUID_WORK || TYPELEVEL==TYPELEVEL_FLUID) update_linked_nodes_2(np, gl, TYPELEVEL);
 }
 
 
