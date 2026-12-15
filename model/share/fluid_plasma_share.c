@@ -933,9 +933,11 @@ bool clip_ee_from_TEMODEL(np_t np, gl_t *gl, double rhoe, double T, double Tv, d
 void find_Dstar(np_t *np, gl_t *gl, long l, long theta, metrics_t metricsint, flux_t Dstar) {
   double Vstar;
   double DeltaVrstar,sigma;
-  long flux,r,row,k,i,m;
+  long flux,r,row,k;
+  //long i,m;
   long dim,spec;
-  dim_t dTedx,V,dTkdx;
+  dim_t V;
+  //dim_t dTedx,dTkdx;
   EXM_vec3D_t Vk,Ve,E,DeltaVr;
   double T,Te,etstar,Vkstar,Vestar,hk,Estar;
   spec_t mu;
@@ -974,7 +976,7 @@ void find_Dstar(np_t *np, gl_t *gl, long l, long theta, metrics_t metricsint, fl
   }
 
   for (k=0; k<ncs; k++){
-    Dstar[k]+=(_s(k)-_betag(gl,k)+_betaa(gl,k))*_mu(np,gl,l,k)*Estar;
+    Dstar[k]+=(_s(k)-_betag(gl,k)+_betaa(gl,k))*mu[k]*Estar;
   }
 #ifdef _CHEM_BALLISTIC
   add_Dstar_ballistic_groups(np, gl, l, metricsint, theta, Dstar);
@@ -994,12 +996,12 @@ void find_Dstar(np_t *np, gl_t *gl, long l, long theta, metrics_t metricsint, fl
         find_Vk_from_Vk_at_interfaces(np, gl, l, spec, Vk);
       }
       
-      for (i=0; i<nd; i++){
-        dTkdx[i]=0.0;
-        for (m=0; m<nd; m++) {
-          dTkdx[i]+=_dTkdXj(np,gl,l,m,spec)*_X(np[l],m,i)/2.0;
-        }
-      }
+      //for (i=0; i<nd; i++){
+      //  dTkdx[i]=0.0;
+      //  for (m=0; m<nd; m++) {
+      //    dTkdx[i]+=_dTkdXj(np,gl,l,m,spec)*_X(np[l],m,i)/2.0;
+      //  }
+      //}
       // get rid of the charged species thermal diffusion here, which we will add in Kstar matrix for stability
       //for (dim=0; dim<nd; dim++) Vk[dim]+=_mu(np,gl,l,spec)*kB/fabs(_C(spec))*dTkdx[dim];
     
@@ -1020,12 +1022,12 @@ void find_Dstar(np_t *np, gl_t *gl, long l, long theta, metrics_t metricsint, fl
     find_Ve_from_J(np, gl, l, Ve);
     //find_Ve_from_Je(np, gl, l, Ve);
 
-    for (i=0; i<nd; i++){
-      dTedx[i]=0.0;
-      for (m=0; m<nd; m++) {
-        dTedx[i]+=_dTedXj(np,gl,l,m)*_X(np[l],m,i)/2.0;
-      }
-    }
+    //for (i=0; i<nd; i++){
+    //  dTedx[i]=0.0;
+    //  for (m=0; m<nd; m++) {
+    //    dTedx[i]+=_dTedXj(np,gl,l,m)*_X(np[l],m,i)/2.0;
+    //  }
+    //}
     // get rid of the electron thermal diffusion due to pressure gradients within electron velocity (we will add this in Kstar matrix for stability)
     //for (dim=0; dim<nd; dim++) Ve[dim]+=_mu(np,gl,l,speceminus)*kB/fabs(_C(speceminus))*dTedx[dim];
 

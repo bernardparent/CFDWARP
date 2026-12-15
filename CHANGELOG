@@ -7,6 +7,15 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 15a
+  * in the plasma modules, D* no longer finds the temperature gradients of the charged species
+    and of the electrons, which only commented-out lines used; the result is unchanged;
+    with wafer3D.wrp, _Epotential and _NH3_Plasma_32s on 89x89x35 nodes and 16 threads,
+    UpdateFluid() is 1.02 times faster
+  * in /model/share/fluid_plasma_share.c
+    - in find_Dstar(), the loops finding the temperature gradients of the charged species and
+      of the electrons are commented out, and the mobility found before the loop on r is reused
+
 2026 DEC 11a
   * with DISTMPI, a run with nodes paired by Link() in Bdry() no longer stops when NDEBUG is
     defined or when an EM field is solved; the result is unchanged
