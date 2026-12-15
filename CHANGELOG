@@ -7,6 +7,23 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 15b
+  * with DISTMPI, the halo exchanges of U, Uemfield and dUincemfield send one message per
+    neighbouring rank and complete all messages before any computation; the result is unchanged;
+    with wafer3D.wrp on 16 ranks of 1 thread communicating through TCP, an iteration is 2.4 times
+    faster
+  * in /cycle/share/cycle_share.c
+    - in exchange_U(), the node counts are no longer sent, the receives are posted first, U is
+      packed in one buffer per neighbour sent with MPI_Isend(), and find_prim_fluid() is called
+      after MPI_Waitall(); the buffered sends and the final MPI_Barrier() are removed
+    - in exchange_U_emfield(), Uemfield is sent in one message per neighbouring rank with
+      MPI_Irecv() and MPI_Isend() instead of one MPI_Send() per node, and the final MPI_Barrier()
+      is removed
+  * in /cycle/tsemf/_AF/tsemf.c
+    - in exchange_dUinc_emfield(), dUincemfield is sent in one message per neighbouring rank
+      instead of one MPI_Bcast_Node() per node of the whole domain, and the final MPI_Barrier()
+      is removed
+
 2026 DEC 15a
   * in the plasma modules, D* no longer finds the temperature gradients of the charged species
     and of the electrons, which only commented-out lines used; the result is unchanged;

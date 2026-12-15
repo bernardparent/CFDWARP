@@ -1818,110 +1818,80 @@ long _numthread_optimized(long numzone){
 
 
 void exchange_U(np_t *np, gl_t *gl){
-  int bl,rankrecv,numproc,ranksend,thisrank,pack_size_Ulocal,pack_size_cnt;
-  long i,j,k,flux,iterator,cnt,prevcnt,total;
-  long primcnt=0;
-  long bufsize=0;
-  long *recvcnt,*sendcnt,*processcnt;
-  long *primnodenums=NULL;
-  long *processnodenums;
-  double *buf,*bufptr;
-  zone_t zonesend,zonerecv,zone;
-  flux_t *recvUlocal;
-  flux_t *sendUlocal=NULL;
-  MPI_Status MPI_Status1;
- 
+  int rank,thisrank,numproc;
+  long i,j,k,flux,cnt,numreq,primcnt;
+  long *sendcnt,*recvcnt,*primnodenums;
+  double **sendbuf,**recvbuf;
+  zone_t zone;
+  MPI_Request *request;
+
   MPI_Comm_rank(MPI_COMM_WORLD, &thisrank);
   MPI_Comm_size(MPI_COMM_WORLD, &numproc);
-  recvcnt=(long *)malloc(numproc*sizeof(long));
   sendcnt=(long *)malloc(numproc*sizeof(long));
-  processcnt=(long *)malloc(numproc*sizeof(long));
-  processnodenums=(long *)malloc(numproc*sizeof(long));
-  for (i=0; i<numproc; i++){
-    sendcnt[i]=0;
-    processcnt[i]=0;
-  }
-  for (ranksend=0; ranksend<numproc; ranksend++){
-    zonesend=_domain_from_rank(ranksend,gl);
-    for (rankrecv=0; rankrecv<numproc; rankrecv++){
-      if (rankrecv!=ranksend && (ranksend==thisrank || rankrecv==thisrank)){
-        zonerecv=_domain_lim_from_rank(rankrecv,gl);
-        if (is_zone_intersecting_zone(zonesend,zonerecv)){
-          zone=_zone_intersection(zonesend,zonerecv);
-          for_ijk(zone,is,js,ks,ie,je,ke){
-                if (ranksend==thisrank) {
-                  for (total=0,iterator=0; iterator<numproc; iterator++) total+=sendcnt[iterator];
-                  for (prevcnt=0,iterator=0; iterator<=rankrecv; iterator++) prevcnt+=sendcnt[iterator];
-                  sendUlocal=(flux_t *)realloc(sendUlocal,(total+1)*sizeof(flux_t));
-                  for (iterator=prevcnt+1;iterator<total+1;iterator++){
-                    for (flux=0; flux<nf; flux++) *(*(sendUlocal + iterator) + flux)=*(*(sendUlocal + iterator-1) + flux);
-                  }
-                  for (flux=0; flux<nf; flux++) *(*(sendUlocal + prevcnt) + flux)=np[_ai(gl,i,j,k)].bs->U[flux];
-                  sendcnt[rankrecv]++;
-                }
-                if (rankrecv==thisrank){
-                  for (prevcnt=0,iterator=0; iterator<=ranksend; iterator++) prevcnt+=processcnt[iterator];
-                  processnodenums=(long *)realloc(processnodenums,(prevcnt+1)*sizeof(long));
-                  processnodenums[prevcnt]=_ai(gl,i,j,k);
-                  processcnt[ranksend]++;
-                  if (is_node_resumed(np[_ai(gl,i,j,k)])){
-                    primnodenums=(long *)realloc(primnodenums,(primcnt+1)*sizeof(long));
-                    primnodenums[primcnt]=_ai(gl,i,j,k);
-                    primcnt++;
-                  }
-                }
-          }
-        }
-      }
+  recvcnt=(long *)malloc(numproc*sizeof(long));
+  sendbuf=(double **)malloc(numproc*sizeof(double *));
+  recvbuf=(double **)malloc(numproc*sizeof(double *));
+  request=(MPI_Request *)malloc(2*numproc*sizeof(MPI_Request));
+  numreq=0;
+  /* post the receives first; the receiver finds the number of nodes from the domains, as the sender does */
+  for (rank=0; rank<numproc; rank++){
+    recvcnt[rank]=0;
+    recvbuf[rank]=NULL;
+    if (rank!=thisrank && is_zone_intersecting_zone(_domain_from_rank(rank,gl),_domain_lim_from_rank(thisrank,gl))){
+      zone=_zone_intersection(_domain_from_rank(rank,gl),_domain_lim_from_rank(thisrank,gl));
+      for_ijk(zone,is,js,ks,ie,je,ke) recvcnt[rank]++;
+      recvbuf[rank]=(double *)malloc(recvcnt[rank]*nf*sizeof(double));
+      MPI_Irecv(recvbuf[rank],recvcnt[rank]*nf,MPI_DOUBLE,rank,5100,MPI_COMM_WORLD,&request[numreq++]);
     }
   }
- 
-  if(numproc != 1){
-    for (rankrecv=0; rankrecv<numproc; rankrecv++){
-      if (thisrank!=rankrecv){
-        MPI_Pack_size(nf*sendcnt[rankrecv],MPI_DOUBLE,MPI_COMM_WORLD,&pack_size_Ulocal);
-        MPI_Pack_size(1,MPI_LONG,MPI_COMM_WORLD,&pack_size_cnt);
-        bufsize+=((2*MPI_BSEND_OVERHEAD)+pack_size_Ulocal+pack_size_cnt);
+  /* pack U of the nodes each neighbour needs in one buffer per neighbour, and send it */
+  for (rank=0; rank<numproc; rank++){
+    sendcnt[rank]=0;
+    sendbuf[rank]=NULL;
+    if (rank!=thisrank && is_zone_intersecting_zone(_domain_from_rank(thisrank,gl),_domain_lim_from_rank(rank,gl))){
+      zone=_zone_intersection(_domain_from_rank(thisrank,gl),_domain_lim_from_rank(rank,gl));
+      for_ijk(zone,is,js,ks,ie,je,ke) sendcnt[rank]++;
+      sendbuf[rank]=(double *)malloc(sendcnt[rank]*nf*sizeof(double));
+      cnt=0;
+      for_ijk(zone,is,js,ks,ie,je,ke){
+        for (flux=0; flux<nf; flux++) sendbuf[rank][cnt*nf+flux]=np[_ai(gl,i,j,k)].bs->U[flux];
+        cnt++;
+      }
+      MPI_Isend(sendbuf[rank],sendcnt[rank]*nf,MPI_DOUBLE,rank,5100,MPI_COMM_WORLD,&request[numreq++]);
+    }
+  }
+  /* complete every send and receive before any computation, so that no neighbour waits for this rank */
+  MPI_Waitall(numreq,request,MPI_STATUSES_IGNORE);
+  /* unpack in the same node order as the sender packed */
+  primcnt=0;
+  primnodenums=(long *)malloc(sizeof(long));
+  for (rank=0; rank<numproc; rank++){
+    if (recvcnt[rank]>0){
+      zone=_zone_intersection(_domain_from_rank(rank,gl),_domain_lim_from_rank(thisrank,gl));
+      primnodenums=(long *)realloc(primnodenums,(primcnt+recvcnt[rank])*sizeof(long));
+      cnt=0;
+      for_ijk(zone,is,js,ks,ie,je,ke){
+        for (flux=0; flux<nf; flux++) np[_ai(gl,i,j,k)].bs->U[flux]=recvbuf[rank][cnt*nf+flux];
+        if (is_node_resumed(np[_ai(gl,i,j,k)])) primnodenums[primcnt++]=_ai(gl,i,j,k);
+        cnt++;
       }
     }
-    buf=(double *)malloc(bufsize);
-    MPI_Buffer_attach(buf, bufsize);
-    for (rankrecv=0; rankrecv<numproc; rankrecv++){
-      if (thisrank!=rankrecv){
-        for (prevcnt=0,iterator=0; iterator<rankrecv; iterator++) prevcnt+=sendcnt[iterator];
-        MPI_Bsend(&sendcnt[rankrecv],1,MPI_LONG,rankrecv,5101,MPI_COMM_WORLD);
-        if (sendcnt[rankrecv]!=0) MPI_Bsend(&sendUlocal[prevcnt],nf*sendcnt[rankrecv],MPI_DOUBLE,rankrecv,5100,MPI_COMM_WORLD);
-      }
-    }
-    free(sendUlocal);
-    for (ranksend=0; ranksend<numproc; ranksend++){
-      if (thisrank!=ranksend){
-        MPI_Recv(&recvcnt[ranksend],1,MPI_LONG,ranksend,5101,MPI_COMM_WORLD,&MPI_Status1);
-        recvUlocal=(flux_t *)malloc(recvcnt[ranksend]*sizeof(flux_t));
-        if (recvcnt[ranksend]!=0) MPI_Recv(recvUlocal,recvcnt[ranksend]*nf,MPI_DOUBLE,ranksend,5100,MPI_COMM_WORLD,&MPI_Status1);
-        for (cnt=0; cnt<recvcnt[ranksend]; cnt++){
-          for (prevcnt=0,iterator=0; iterator<ranksend; iterator++) prevcnt+=processcnt[iterator];
-          for (flux=0; flux<nf; flux++) np[processnodenums[prevcnt+cnt]].bs->U[flux]=*(*(recvUlocal + cnt) + flux);
-        }
-        free(recvUlocal);
-      }
-    }
-
+  }
 #ifdef OPENMPTHREADS
 #pragma omp parallel for private(cnt) schedule(dynamic)
 #endif
-    for (cnt=0; cnt<primcnt; cnt++) find_prim_fluid(np,primnodenums[cnt],gl);
- 
-    MPI_Buffer_detach(&bufptr,&bl);
-    free(buf);
+  for (cnt=0; cnt<primcnt; cnt++) find_prim_fluid(np,primnodenums[cnt],gl);
+
+  for (rank=0; rank<numproc; rank++){
+    free(sendbuf[rank]);
+    free(recvbuf[rank]);
   }
-  
-  free(processnodenums);
   free(primnodenums);
-  free(processcnt);
+  free(request);
+  free(recvbuf);
+  free(sendbuf);
   free(recvcnt);
   free(sendcnt);
-  MPI_Barrier(MPI_COMM_WORLD);
 }
 
 
@@ -2210,38 +2180,69 @@ void find_constant_dtau(np_t *np, gl_t *gl, long l, double *dtau){
 #ifdef DISTMPI
 
 void exchange_U_emfield(np_t *np, gl_t *gl){
-  int rankrecv,numproc,ranksend,thisrank;
-  long i,j,k,flux;
-  zone_t zonesend,zonerecv,zone;
-  fluxemfield_t Ulocal;
-  MPI_Status MPI_Status1;
+  int rank,numproc,thisrank;
+  long i,j,k,flux,cnt,numreq;
+  long *sendcnt,*recvcnt;
+  double **sendbuf,**recvbuf;
+  zone_t zone;
+  MPI_Request *request;
 
   MPI_Comm_rank(MPI_COMM_WORLD, &thisrank);
   MPI_Comm_size(MPI_COMM_WORLD, &numproc);
-  
-  for (ranksend=0; ranksend<numproc; ranksend++){
-    zonesend=_domain_from_rank(ranksend,gl);
-    for (rankrecv=0; rankrecv<numproc; rankrecv++){
-      if (rankrecv!=ranksend && (ranksend==thisrank || rankrecv==thisrank)){
-        zonerecv=_domain_lim_from_rank(rankrecv,gl);
-        if (is_zone_intersecting_zone(zonesend,zonerecv)){
-          zone=_zone_intersection(zonesend,zonerecv);
-          for_ijk(zone,is,js,ks,ie,je,ke){
-                if (ranksend==thisrank) {
-                  for (flux=0; flux<nfe; flux++) Ulocal[flux]=np[_ai(gl,i,j,k)].bs->Uemfield[flux];
-                  MPI_Send(Ulocal,nfe,MPI_DOUBLE,rankrecv,42975,MPI_COMM_WORLD);
-                }
-                if (rankrecv==thisrank) {
-                  MPI_Recv(Ulocal,nfe,MPI_DOUBLE,ranksend,42975,MPI_COMM_WORLD,&MPI_Status1);
-                  for (flux=0; flux<nfe; flux++) np[_ai(gl,i,j,k)].bs->Uemfield[flux]=Ulocal[flux];
-                }
-          }
-        }
+  sendcnt=(long *)malloc(numproc*sizeof(long));
+  recvcnt=(long *)malloc(numproc*sizeof(long));
+  sendbuf=(double **)malloc(numproc*sizeof(double *));
+  recvbuf=(double **)malloc(numproc*sizeof(double *));
+  request=(MPI_Request *)malloc(2*numproc*sizeof(MPI_Request));
+  numreq=0;
+  /* post the receives first: one message from each rank whose domain overlaps the domain_lim of this rank */
+  for (rank=0; rank<numproc; rank++){
+    recvcnt[rank]=0;
+    recvbuf[rank]=NULL;
+    if (rank!=thisrank && is_zone_intersecting_zone(_domain_from_rank(rank,gl),_domain_lim_from_rank(thisrank,gl))){
+      zone=_zone_intersection(_domain_from_rank(rank,gl),_domain_lim_from_rank(thisrank,gl));
+      for_ijk(zone,is,js,ks,ie,je,ke) recvcnt[rank]++;
+      recvbuf[rank]=(double *)malloc(recvcnt[rank]*nfe*sizeof(double));
+      MPI_Irecv(recvbuf[rank],recvcnt[rank]*nfe,MPI_DOUBLE,rank,42975,MPI_COMM_WORLD,&request[numreq++]);
+    }
+  }
+  /* pack Uemfield of the nodes each neighbour needs in one buffer per neighbour, and send it */
+  for (rank=0; rank<numproc; rank++){
+    sendcnt[rank]=0;
+    sendbuf[rank]=NULL;
+    if (rank!=thisrank && is_zone_intersecting_zone(_domain_from_rank(thisrank,gl),_domain_lim_from_rank(rank,gl))){
+      zone=_zone_intersection(_domain_from_rank(thisrank,gl),_domain_lim_from_rank(rank,gl));
+      for_ijk(zone,is,js,ks,ie,je,ke) sendcnt[rank]++;
+      sendbuf[rank]=(double *)malloc(sendcnt[rank]*nfe*sizeof(double));
+      cnt=0;
+      for_ijk(zone,is,js,ks,ie,je,ke){
+        for (flux=0; flux<nfe; flux++) sendbuf[rank][cnt*nfe+flux]=np[_ai(gl,i,j,k)].bs->Uemfield[flux];
+        cnt++;
+      }
+      MPI_Isend(sendbuf[rank],sendcnt[rank]*nfe,MPI_DOUBLE,rank,42975,MPI_COMM_WORLD,&request[numreq++]);
+    }
+  }
+  MPI_Waitall(numreq,request,MPI_STATUSES_IGNORE);
+  /* unpack in the same node order as the sender packed */
+  for (rank=0; rank<numproc; rank++){
+    if (recvcnt[rank]>0){
+      zone=_zone_intersection(_domain_from_rank(rank,gl),_domain_lim_from_rank(thisrank,gl));
+      cnt=0;
+      for_ijk(zone,is,js,ks,ie,je,ke){
+        for (flux=0; flux<nfe; flux++) np[_ai(gl,i,j,k)].bs->Uemfield[flux]=recvbuf[rank][cnt*nfe+flux];
+        cnt++;
       }
     }
-  } 
-   
-  MPI_Barrier(MPI_COMM_WORLD);
+  }
+  for (rank=0; rank<numproc; rank++){
+    free(sendbuf[rank]);
+    free(recvbuf[rank]);
+  }
+  free(request);
+  free(recvbuf);
+  free(sendbuf);
+  free(recvcnt);
+  free(sendcnt);
 }
 
 
