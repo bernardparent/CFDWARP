@@ -17,7 +17,7 @@ typedef struct {
   zone_t domain_post;
   input_t *input;
   double CFLinit;
-  bool VERBOSE,POSTMODULE,CYCLEMODULE,RESETITERCOUNT,GRIDONLY;
+  bool VERBOSE,POSTMODULE,CYCLEMODULE,RESETITERCOUNT,GRIDONLY,SPLITPROBE;
   //bool EXTRANODE;
   long module_level;
   long TYPELEVEL;

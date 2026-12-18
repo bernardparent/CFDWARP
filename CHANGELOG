@@ -7,6 +7,35 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 18a
+  * with DISTMPI and no -dom, the domain is split by work: the control file is first read up to
+    Block() with the equal split, the number of pieces along i, j and k and the position of the
+    cuts are chosen to minimize the work of the busiest rank (half its fluid nodes and half its
+    EM field nodes, each relative to the mean), and the control file is then read again with that
+    split; with -dom, the split and the result are unchanged; with wafer3D.wrp on 8 ranks of 2
+    threads communicating through TCP, the split is that of -dom 2 2 2 and an iteration is 1.45
+    times faster than with the former automatic split; with some rank counts (16 or 32 with
+    wafer3D.wrp), a cut falls where IMAF hangs, as some -dom splits already do, and -dom must
+    then be used
+  * in /src/common.c
+    - added find_domain_split_by_work(): finds the split by work from the node types set by
+      Block() on all ranks
+    - in create_node(), the node data is zeroed when allocated, since the probe pass leaves freed
+      memory that is not zero
+    - in _node_rank(), the rank is read from the piece tables gl->domainpiece[] instead of being
+      found from equal cuts
+  * in /src/common.h
+    - DISTDOMAIN_METHOD_WORK, DISTDOMAIN_METHOD_PROBE, gl->domaincut[], gl->domainpiece[] and
+      gl->domainpiece_lim added
+  * in /src/control.c
+    - in readcontrol_actions(), Grid() fills the piece tables from the cuts by work or from equal
+      cuts; in the probe pass, Block() calls find_domain_split_by_work(), and Bdry(), the model,
+      Init() and Disc() are skipped
+    - in read_control(), with DISTMPI, more than one rank and no -dom, read_control() first calls
+      itself for the probe pass and then disposes of the nodes that pass created
+  * in /src/control.h
+    - SPLITPROBE added to readcontrolarg_t
+
 2026 DEC 15b
   * with DISTMPI, the halo exchanges of U, Uemfield and dUincemfield send one message per
     neighbouring rank and complete all messages before any computation; the result is unchanged;

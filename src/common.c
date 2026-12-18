@@ -943,7 +943,7 @@ void invert_diagonal_matrix(sqmat_t mat1, sqmat_t mat2){
 
 
 void create_node(np_t *np, long i, long j, long k){
-  np->bs=(npbs_t *) malloc(sizeof(npbs_t));
+  np->bs=(npbs_t *) calloc(1,sizeof(npbs_t));
   np->bdryparam=NULL;
   np->linkarray=NULL;
   if (np->bs==NULL) {
@@ -1763,22 +1763,180 @@ zone_t _domain_lim_from_domain(zone_t domain, gl_t *gl){
 
 int _node_rank(gl_t *gl, long i, long j, long k){
   int rank;
-  zone_t domainlim;
   if (!gl->DISTDOMAIN) return(0);
-  domainlim=_domain_lim_from_domain(gl->domain_all, gl);
-  assert(is_node_in_zone(i,j,k,domainlim));
-
-#ifdef _2D
-  rank=(i-domainlim.is)*gl->numdomain_i/(domainlim.ie-domainlim.is+2)
-      +gl->numdomain_i*((j-domainlim.js)*gl->numdomain_j/(domainlim.je-domainlim.js+2));
+  assert(is_node_in_zone(i,j,k,gl->domainpiece_lim));
+  rank=gl->domainpiece[0][i-gl->domainpiece_lim.is];
+#ifdef _2DL
+  rank+=gl->numdomain_i*gl->domainpiece[1][j-gl->domainpiece_lim.js];
 #endif
-#ifdef _3D
-  rank=(i-domainlim.is)*gl->numdomain_i/(domainlim.ie-domainlim.is+2)
-      +gl->numdomain_i*((j-domainlim.js)*gl->numdomain_j/(domainlim.je-domainlim.js+2))
-      +gl->numdomain_i*gl->numdomain_j*((k-domainlim.ks)*gl->numdomain_k/(domainlim.ke-domainlim.ks+2));
+#ifdef _3DL
+  rank+=gl->numdomain_i*gl->numdomain_j*gl->domainpiece[2][k-gl->domainpiece_lim.ks];
 #endif
-
   return(rank);
+}
+
+
+/* called after Block() in the probe pass of read_control(): from the valid fluid and EM field
+ * nodes of the whole domain, find the number of pieces along i,j,k and the position of the cuts
+ * that minimize the work of the busiest rank. The work of a rank is 0.5 times its fluid nodes over
+ * the mean plus 0.5 times its EM field nodes over the mean. Along each direction, the cuts are placed
+ * where the work summed over the planes reaches 1/n, 2/n, etc. of the total (a plane straddling the
+ * target exactly goes to the lower piece, whatever the roundoff). Among the splits whose busiest rank
+ * is within SPLIT_TOLERANCE of the best, the one with the smallest cut area is taken.
+ * The result is stored in gl->numdomain_* and gl->domaincut[] */
+#define SPLIT_MINTHICK 4
+#define SPLIT_TOLERANCE 0.02
+void find_domain_split_by_work(np_t *np, gl_t *gl){
+  int rank,proc;
+  long i,j,k,x,dim,p,cnt,n[3],N[3],nbest[3],x0[3],area,areabest,pass,*cut[3],*cutbest[3],*piece[3],*numF,*numE;
+  unsigned char *map,*mapall;
+  double wF,wE,Ftot,Etot,cum,total,load,loadmax,loadbest,loadsplit,*plane[3];
+
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &proc);
+  x0[0]=gl->domain_all.is;
+  x0[1]=gl->domain_all.js;
+  x0[2]=gl->domain_all.ks;
+  N[0]=gl->domain_all.ie-x0[0]+1;
+  N[1]=gl->domain_all.je-x0[1]+1;
+  N[2]=gl->domain_all.ke-x0[2]+1;
+  /* bit 0: valid fluid node; bit 1: valid EM field node; gathered on rank 0 */
+  map=(unsigned char *)calloc(N[0]*N[1]*N[2],sizeof(unsigned char));
+  for_ijk(gl->domain,is,js,ks,ie,je,ke){
+    cnt=((i-x0[0])*N[1]+(j-x0[1]))*N[2]+(k-x0[2]);
+    if (is_node_valid(np[_ai(gl,i,j,k)],TYPELEVEL_FLUID)) map[cnt]|=1;
+#ifdef EMFIELD
+    if (is_node_valid(np[_ai(gl,i,j,k)],TYPELEVEL_EMFIELD)) map[cnt]|=2;
+#endif
+  }
+  mapall=NULL;
+  if (rank==0) mapall=(unsigned char *)malloc(N[0]*N[1]*N[2]*sizeof(unsigned char));
+  MPI_Reduce(map,mapall,(int)(N[0]*N[1]*N[2]),MPI_UNSIGNED_CHAR,MPI_BOR,0,MPI_COMM_WORLD);
+  free(map);
+
+  for (dim=0; dim<3; dim++) {
+    nbest[dim]=1;
+    cut[dim]=(long *)malloc(sizeof(long)*(proc+1));
+    cutbest[dim]=(long *)malloc(sizeof(long)*(proc+1));
+  }
+  if (rank==0){
+    /* number of valid fluid and EM field nodes in each plane normal to i, j and k */
+    numF=(long *)calloc(proc+N[0]+N[1]+N[2],sizeof(long));
+    numE=(long *)calloc(proc+N[0]+N[1]+N[2],sizeof(long));
+    for (i=0; i<N[0]; i++){
+      for (j=0; j<N[1]; j++){
+        for (k=0; k<N[2]; k++){
+          cnt=(i*N[1]+j)*N[2]+k;
+          numF[i]+=mapall[cnt]&1;           numE[i]+=(mapall[cnt]>>1)&1;
+          numF[N[0]+j]+=mapall[cnt]&1;      numE[N[0]+j]+=(mapall[cnt]>>1)&1;
+          numF[N[0]+N[1]+k]+=mapall[cnt]&1; numE[N[0]+N[1]+k]+=(mapall[cnt]>>1)&1;
+        }
+      }
+    }
+    Ftot=0.0;
+    Etot=0.0;
+    for (i=0; i<N[0]; i++) {
+      Ftot+=(double)numF[i];
+      Etot+=(double)numE[i];
+    }
+    wF=0.5;
+    wE=0.5;
+    if (Etot==0.0) { wF=1.0; wE=0.0; Etot=1.0; }
+    if (Ftot==0.0) { wF=0.0; wE=1.0; Ftot=1.0; }
+    for (dim=0; dim<3; dim++){
+      plane[dim]=(double *)malloc(sizeof(double)*N[dim]);
+      piece[dim]=(long *)malloc(sizeof(long)*N[dim]);
+      cnt=(dim==0?0:(dim==1?N[0]:N[0]+N[1]));
+      for (x=0; x<N[dim]; x++) plane[dim][x]=wF*(double)numF[cnt+x]/Ftot+wE*(double)numE[cnt+x]/Etot;
+    }
+
+    /* pass 0 finds the lowest load of the busiest rank over all splits; pass 1 takes, among the
+       splits within SPLIT_TOLERANCE of it, the one with the smallest cut area */
+    loadbest=1e99;
+    loadsplit=0.0;
+    areabest=LONG_MAX;
+    for (pass=0; pass<2; pass++){
+      for (n[0]=1; n[0]<=proc; n[0]++){
+        for (n[1]=1; n[1]<=(nd>1?proc:1); n[1]++){
+          n[2]=proc/(n[0]*n[1]);
+          if (n[0]*n[1]*n[2]!=proc || (nd<3 && n[2]!=1) || n[0]*SPLIT_MINTHICK>N[0]
+           || (nd>1 && n[1]*SPLIT_MINTHICK>N[1]) || (nd>2 && n[2]*SPLIT_MINTHICK>N[2])) continue;
+          area=(n[0]-1)*N[1]*N[2]+(n[1]-1)*N[0]*N[2]+(n[2]-1)*N[0]*N[1];
+          if (pass==1 && area>=areabest) continue;
+          /* cuts from the plane sums, and the piece along each direction of every plane */
+          for (dim=0; dim<3; dim++){
+            total=0.0;
+            for (x=0; x<N[dim]; x++) total+=plane[dim][x];
+            cut[dim][0]=0;
+            cum=0.0;
+            x=0;
+            for (p=1; p<n[dim]; p++){
+              while (x<N[dim] && cum+0.5*plane[dim][x]<=total*(double)p/(double)n[dim]*(1.0+1e-12)) {
+                cum+=plane[dim][x];
+                x++;
+              }
+              cut[dim][p]=max(cut[dim][p-1]+SPLIT_MINTHICK,min(x,N[dim]-SPLIT_MINTHICK*(n[dim]-p)));
+            }
+            cut[dim][n[dim]]=N[dim];
+            for (p=0; p<n[dim]; p++) for (x=cut[dim][p]; x<cut[dim][p+1]; x++) piece[dim][x]=p;
+          }
+          /* load of the busiest rank */
+          for (p=0; p<proc; p++) {
+            numF[p]=0;
+            numE[p]=0;
+          }
+          for (i=0; i<N[0]; i++){
+            for (j=0; j<N[1]; j++){
+              for (k=0; k<N[2]; k++){
+                cnt=(i*N[1]+j)*N[2]+k;
+                p=piece[0][i]+n[0]*(piece[1][j]+n[1]*piece[2][k]);
+                numF[p]+=mapall[cnt]&1;
+                numE[p]+=(mapall[cnt]>>1)&1;
+              }
+            }
+          }
+          loadmax=0.0;
+          for (p=0; p<proc; p++) {
+            load=(wF*(double)numF[p]/Ftot+wE*(double)numE[p]/Etot)*(double)proc;
+            loadmax=max(loadmax,load);
+          }
+          if (pass==0) loadbest=min(loadbest,loadmax);
+          if (pass==1 && loadmax<=loadbest*(1.0+SPLIT_TOLERANCE)){
+            areabest=area;
+            loadsplit=loadmax;
+            for (dim=0; dim<3; dim++) {
+              nbest[dim]=n[dim];
+              for (p=0; p<=n[dim]; p++) cutbest[dim][p]=cut[dim][p];
+            }
+          }
+        }
+      }
+      if (loadbest>1e98) fatal_error("No domain split found by find_domain_split_by_work() for %d ranks: the grid has fewer than %d nodes per rank along some direction. Use -dom instead.",proc,SPLIT_MINTHICK);
+    }
+    wfprintf(stdout,"[split by work %ldx%ldx%ld: busiest rank at %.3f times the mean load; cuts at",nbest[0],nbest[1],nbest[2],loadsplit);
+    for (dim=0; dim<nd; dim++){
+      wfprintf(stdout," %c",'i'+(int)dim);
+      if (nbest[dim]==1) wfprintf(stdout," none");
+      for (p=1; p<nbest[dim]; p++) wfprintf(stdout,"%s%ld",p==1?"=":",",cutbest[dim][p]+x0[dim]);
+    }
+    wfprintf(stdout,"]");
+    for (dim=0; dim<3; dim++) {
+      free(plane[dim]);
+      free(piece[dim]);
+    }
+    free(numF);
+    free(numE);
+    free(mapall);
+  }
+  MPI_Bcast(nbest,3,MPI_LONG,0,MPI_COMM_WORLD);
+  for (dim=0; dim<3; dim++) {
+    MPI_Bcast(cutbest[dim],(int)(nbest[dim]+1),MPI_LONG,0,MPI_COMM_WORLD);
+    free(cut[dim]);
+    gl->domaincut[dim]=cutbest[dim];
+  }
+  gl->numdomain_i=nbest[0];
+  gl->numdomain_j=nbest[1];
+  gl->numdomain_k=nbest[2];
 }
 
 

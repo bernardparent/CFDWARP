@@ -1326,10 +1326,12 @@ void readcontrol_actions(char *actionname, char **argum, SOAP_codex_t *codex){
 #ifdef DISTMPI
     zone_t domainlim;
     int ndomi,ndomj,ndomk;
+    long dim,x,xs,xe,xs_all,numdomain,piece;
     double ndomi_opt,ndomj_opt,ndomk_opt,err,errthis;
     domainlim=_domain_lim_from_domain(gl->domain_all, gl);
 
     switch (gl->DISTDOMAIN_METHOD){
+      case DISTDOMAIN_METHOD_PROBE:
       case DISTDOMAIN_METHOD_AUTO:
 #ifdef _2D
         //  proci*proj=proc;
@@ -1381,6 +1383,9 @@ void readcontrol_actions(char *actionname, char **argum, SOAP_codex_t *codex){
         }
 #endif
       break;
+      case DISTDOMAIN_METHOD_WORK:
+        /* numdomain_* and domaincut[] were set by find_domain_split_by_work() in the probe pass */
+      break;
       default:
         fatal_error("DISTDOMAIN_METHOD can not be set to %ld.",gl->DISTDOMAIN_METHOD);
     }
@@ -1390,7 +1395,23 @@ void readcontrol_actions(char *actionname, char **argum, SOAP_codex_t *codex){
     if (gl->numdomain_i*gl->numdomain_j*gl->numdomain_k!=proc){
       fatal_error("Number of MPI processes doesn't match grid size: numdomain_i=%ld numdomain_j=%ld numdomain_k=%ld. ",gl->numdomain_i,gl->numdomain_j,gl->numdomain_k);
     }
-    
+
+    /* piece number along i, j and k of each node of domainlim, used by _node_rank():
+       from the cuts by work, or equal pieces */
+    gl->domainpiece_lim=domainlim;
+    for (dim=0; dim<nd; dim++){
+      xs=(dim==0?domainlim.is:(dim==1?domainlim.js:domainlim.ks));
+      xe=(dim==0?domainlim.ie:(dim==1?domainlim.je:domainlim.ke));
+      xs_all=(dim==0?gl->domain_all.is:(dim==1?gl->domain_all.js:gl->domain_all.ks));
+      numdomain=(dim==0?gl->numdomain_i:(dim==1?gl->numdomain_j:gl->numdomain_k));
+      gl->domainpiece[dim]=(int *)malloc(sizeof(int)*(xe-xs+1));
+      for (x=xs; x<=xe; x++){
+        piece=(x-xs)*numdomain/(xe-xs+2);
+        if (gl->DISTDOMAIN_METHOD==DISTDOMAIN_METHOD_WORK)
+          for (piece=0; piece<numdomain-1 && x-xs_all>=gl->domaincut[dim][piece+1]; piece++);
+        gl->domainpiece[dim][x-xs]=(int)piece;
+      }
+    }
     gl->domain_from_rank=(zone_t *)malloc(sizeof(zone_t)*(2+proc));
     gl->domain_lim_from_rank=(zone_t *)malloc(sizeof(zone_t)*(2+proc));
     for (cnt=0; cnt<proc; cnt++) {
@@ -1490,6 +1511,14 @@ void readcontrol_actions(char *actionname, char **argum, SOAP_codex_t *codex){
       fatal_error("The Metrics() module was not found.");
     wfprintf(stdout,"Block..");
     read_block(*argum, codex);
+#ifdef DISTMPI
+    if (((readcontrolarg_t *)codex->action_args)->SPLITPROBE) {
+      find_domain_split_by_work(*np, gl);
+      wfprintf(stdout,"done;\n");
+      ((readcontrolarg_t *)codex->action_args)->module_level++;
+      codex->ACTIONPROCESSED=TRUE;
+    } else {
+#endif
     find_metrics_on_all_nodes((*np), gl, gl->domain);
 
     wfprintf(stdout,"done;\n");
@@ -1508,9 +1537,12 @@ void readcontrol_actions(char *actionname, char **argum, SOAP_codex_t *codex){
 #endif
     }
     codex->ACTIONPROCESSED=TRUE;
+#ifdef DISTMPI
+    }
+#endif
   }
 
-  if (strcmp(actionname,"Bdry")==0 && !((readcontrolarg_t *)codex->action_args)->GRIDONLY) {
+  if (strcmp(actionname,"Bdry")==0 && !((readcontrolarg_t *)codex->action_args)->GRIDONLY && !((readcontrolarg_t *)codex->action_args)->SPLITPROBE) {
     if (((readcontrolarg_t *)codex->action_args)->module_level!=3)
       fatal_error("The Block() module was not found.");
     wfprintf(stdout,"Bdry..");
@@ -1525,7 +1557,7 @@ void readcontrol_actions(char *actionname, char **argum, SOAP_codex_t *codex){
     codex->ACTIONPROCESSED=TRUE;
   }
 
-  if (strcmp(actionname,ControlActionName_Model)==0 && !((readcontrolarg_t *)codex->action_args)->GRIDONLY) {
+  if (strcmp(actionname,ControlActionName_Model)==0 && !((readcontrolarg_t *)codex->action_args)->GRIDONLY && !((readcontrolarg_t *)codex->action_args)->SPLITPROBE) {
     if (((readcontrolarg_t *)codex->action_args)->module_level!=4)
       fatal_error("The Bdry() module was not found.");
     wfprintf(stdout,"%s..",ControlActionName_Model);
@@ -1535,7 +1567,7 @@ void readcontrol_actions(char *actionname, char **argum, SOAP_codex_t *codex){
     codex->ACTIONPROCESSED=TRUE;
   }
   
-  if (strcmp(actionname,"Init")==0  && !((readcontrolarg_t *)codex->action_args)->GRIDONLY) {
+  if (strcmp(actionname,"Init")==0  && !((readcontrolarg_t *)codex->action_args)->GRIDONLY && !((readcontrolarg_t *)codex->action_args)->SPLITPROBE) {
     if (((readcontrolarg_t *)codex->action_args)->module_level!=5)
       fatal_error("The %s() module was not found.",ControlActionName_Model);
     input=((readcontrolarg_t *)codex->action_args)->input;
@@ -1589,7 +1621,7 @@ void readcontrol_actions(char *actionname, char **argum, SOAP_codex_t *codex){
     }
     codex->ACTIONPROCESSED=TRUE;
   }
-  if (strcmp(actionname,"Disc")==0  && !((readcontrolarg_t *)codex->action_args)->GRIDONLY) {
+  if (strcmp(actionname,"Disc")==0  && !((readcontrolarg_t *)codex->action_args)->GRIDONLY && !((readcontrolarg_t *)codex->action_args)->SPLITPROBE) {
     if (((readcontrolarg_t *)codex->action_args)->module_level!=6)
       fatal_error("The Init() module was not found.");
     wfprintf(stdout,"Disc..");
@@ -1645,8 +1677,25 @@ void read_control(char *control_filename, input_t input, bool CYCLEMODULE, bool 
   char *code;
   char str[100];
 #ifdef DISTMPI
-  long nn_sum;
-  int rank;
+  long nn_sum,dim;
+  int rank,proc;
+
+  MPI_Comm_size(MPI_COMM_WORLD, &proc);
+  if (gl->DISTDOMAIN_METHOD==DISTDOMAIN_METHOD_AUTO && !GRIDONLY && proc>1) {
+    /* probe pass: read the control file up to Block() with the equal split, let find_domain_split_by_work()
+       choose the split, and dispose of the nodes before reading the control file again with that split */
+    wfprintf(stdout,"Finding the domain split by work..\n");
+    gl->DISTDOMAIN_METHOD=DISTDOMAIN_METHOD_PROBE;
+    read_control(control_filename, input, FALSE, FALSE, FALSE, RESETITERCOUNT, CFLinit, np, gl);
+    for_ijk(gl->domain_lim,is,js,ks,ie,je,ke) dispose_node(&((*np)[_ai(gl,i,j,k)]));
+    free(*np);
+    free(gl->domain_from_rank);
+    free(gl->domain_lim_from_rank);
+    for (dim=0; dim<nd; dim++) free(gl->domainpiece[dim]);
+    thread_lock_destroy(&(gl->lock),THREADTYPE_ALL);
+    gl->DISTDOMAIN_METHOD=DISTDOMAIN_METHOD_WORK;
+    MPI_Barrier(MPI_COMM_WORLD);
+  }
 #endif
   gl->CONTROL_READ=FALSE;
   gl->INIT_FLUID_READ=FALSE;
@@ -1669,6 +1718,10 @@ void read_control(char *control_filename, input_t input, bool CYCLEMODULE, bool 
   readcontrolarg.VERBOSE=TRUE;
   readcontrolarg.POSTMODULE=POSTMODULE;
   readcontrolarg.GRIDONLY=GRIDONLY;
+  readcontrolarg.SPLITPROBE=FALSE;
+#ifdef DISTMPI
+  if (gl->DISTDOMAIN_METHOD==DISTDOMAIN_METHOD_PROBE) readcontrolarg.SPLITPROBE=TRUE;
+#endif
   readcontrolarg.CYCLEMODULE=CYCLEMODULE;
   readcontrolarg.RESETITERCOUNT=RESETITERCOUNT;
   readcontrolarg.CFLinit=CFLinit;
@@ -1736,6 +1789,12 @@ void read_control(char *control_filename, input_t input, bool CYCLEMODULE, bool 
     /* we need to set gl->nn to a value prior to ProcessCode or gl->effiter_R will not be updated correctly in the function  update_residual() part of the file res.c when called by the cycle module PRIOR to the first iteration*/
 
   SOAP_process_code(code, &codex, SOAP_VARS_KEEP_ALL);
+  if (readcontrolarg.SPLITPROBE) {
+    if (readcontrolarg.module_level!=3) fatal_error("The Block() module was not found.");
+    free(code);
+    SOAP_free_codex(&codex);
+    return;
+  }
   if (readcontrolarg.module_level!=9 && POSTMODULE)
     fatal_error("The Post() module was not found.");
   if (readcontrolarg.module_level!=8 && CYCLEMODULE && !POSTMODULE)

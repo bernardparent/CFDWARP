@@ -30,6 +30,8 @@ typedef double omp_lock_t;
 #ifdef DISTMPI
   #define DISTDOMAIN_METHOD_AUTO 1
   #define DISTDOMAIN_METHOD_USERSPEC   2
+  #define DISTDOMAIN_METHOD_WORK   3
+  #define DISTDOMAIN_METHOD_PROBE  4
 #endif
 
 #define nodeoverlap (max(hbw_res_emfield,max(hbw_res_fluid,hbw_bdry_fluid)+hbw_mem_fluid))
@@ -261,6 +263,9 @@ typedef struct {
 #ifdef DISTMPI
   long numdomain_i,numdomain_j,numdomain_k;
   zone_t *domain_from_rank,*domain_lim_from_rank;
+  long *domaincut[3];   /* with DISTDOMAIN_METHOD_WORK, first node (from 0 at domain_all.is) of each piece along i,j,k */
+  int *domainpiece[3];  /* piece number along i,j,k of each node of domainpiece_lim */
+  zone_t domainpiece_lim;
 #endif
   bool REPORTCLIPPING;
 #if defined(EMFIELD) && defined(DISTMPI)
@@ -675,6 +680,7 @@ void validate_data_structure(np_t *np,gl_t *gl);
 #ifdef DISTMPI
 
 int _node_rank(gl_t *gl, long i, long j, long k);
+void find_domain_split_by_work(np_t *np, gl_t *gl);
 
 int MPI_Bcast_Node(void *message, int count, MPI_Datatype datatype, int root,
                    MPI_Comm comm,long i, long j, long k, gl_t *gl);
