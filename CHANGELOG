@@ -7,6 +7,14 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 22a
+  * with DISTMPI, IMAF no longer hangs at the first iteration when a cut falls between an EM
+    field boundary node and an inner node, as happened with some -dom splits and, since 26dec18a,
+    with the automatic split at some rank counts (16 or 32 with wafer3D.wrp); -dom is then no
+    longer needed; the result is otherwise unchanged
+  * in /cycle/share/cycle_share.c
+    - in solve_TDMA_emfield(), a segment with no inner node is solved without MPI messages
+
 2026 DEC 18a
   * with DISTMPI and no -dom, the domain is split by work: the control file is first read up to
     Block() with the equal split, the number of pieces along i, j and k and the position of the

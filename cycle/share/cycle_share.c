@@ -2542,7 +2542,9 @@ void solve_TDMA_emfield(np_t *np, gl_t *gl, long theta, long ls, long le, int TY
   double tmp;
   MPI_Status MPI_Status1;
 
-  if (gl->EM_MPIBDRY_EXPLICIT){
+  /* numlines==2: the segment has no inner node; it is found when the last node of the domain is not inner but
+     the next node, owned by another process, is. That process does not see this segment, so nothing is exchanged */
+  if (gl->EM_MPIBDRY_EXPLICIT || numlines==2){
     EXM_solve_TDMA(tdma, numlines);
   } else {
     /* if ls node is inner node, need to obtain the tdma[0] from another process that owns ls */
