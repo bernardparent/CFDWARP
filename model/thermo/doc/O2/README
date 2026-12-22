@@ -1,0 +1,87 @@
+O2 electron-impact data, splines and figures (model/thermo/doc/O2)
+
+Sources (kept by make clean)
+cross_sections.txt           BOLSIG+ cross sections: Morgan LXCat O2 set (two attachments,
+                             EFFECTIVE, 0.02 eV excitation, electronic excitations, ionization)
+                             with its six vibrational blocks replaced by one block per level,
+                             v=0->w, w = 1..41: Laporta (Plasma Sources Sci. Technol. 22, 025001,
+                             2013) from 2 eV up; below 2 eV (the O2- resonance) the Morgan
+                             v=1..4 cross sections, zero for w >= 5.  Below 2 eV Laporta is 4 to
+                             7 times the Morgan cross sections and puts the swarm off the
+                             drift-tube data (Te halved at 3 to 10 Td).  Energy loss of every
+                             block: Laporta's.  Plus a CAR-equivalent two-way rotational
+                             excitation (4.2903 meV) built from the CAR line of the Morgan set.
+experimental_data.txt        room-temperature drift-tube data (LXCat, Dutton and LAPLACE
+                             databases): D_T/mu and mue*N vs E/N (D_L/mu blocks left out).
+bolsigminus.txt              bolsigminus deck: one RUNSERIES of 500 E/N values, log-spaced from
+                             3e-4 to 1e5 Td, Tgas = Texc = 300 K, temporal growth, 200-point
+                             automatic grid, SAVERESULTS format 4 (one table per quantity).
+                             The runs reach Te = 3.6e7 K; the fits use those up to Te = 1e7 K
+                             (476 runs, up to 40050 Td), and each table ends at Te = 1e7 K
+                             (fit.py adds an end point there, interpolated between the runs).
+runs.py                      bolsigminus.dat -> bolsigminus_runs.txt
+fit.py                       bolsigminus_runs.txt -> splines.c (the five fits); the knot counts,
+                             windows, pins and seeds of the five fits are set here
+plots.py                     figures, errors.tex and knots.tex from the runs, the drift-tube data
+                             and splines.c
+report.tex                   the report: page 1 the five figures, one shared legend and the errors;
+                             page 2 the table of the knots of the five splines, read from splines.c
+                             The spline errors are computed once, by fit.error(): fit.py
+                             prints them and writes them into splines.c, and plots.py draws
+                             them and writes them into report.pdf, so all show the same
+                             numbers: 100 (spline / run - 1) at every run of the fit window.
+eimpact_bolsig.py            reader of the bolsigminus output (used by runs.py and fit.py)
+eimpact_fit.py               spline fit (port of EXM_f_from_monotonespline, lib/exm/exm.c) and
+                             C code writer (used by fit.py and plots.py)
+eimpact_plot.py              figure style (used by plots.py)
+check_python.py              checks that the python has numpy, scipy and matplotlib
+requirements.txt             the python packages, for pip
+Makefile                     make / make clean
+All the code is in this folder; nothing is read from the parent folder.  A new species is a
+copy of this folder with its own cross sections, deck and settings in runs.py, fit.py, plots.py.
+
+Kept by make (removed by make clean, here or in the parent folder)
+bolsigminus.dat              bolsigminus output (bolsiglog.txt: the log bolsigminus writes)
+splines.c                    the five CFDWARP routines: _EoverN_from_Te_O2, _Te_from_EoverN_O2,
+                             _zetav_from_Te_O2, _Le_from_Te_O2 (model/thermo/_generic/
+                             electronimpact.c; the last two are new there) and _mueN_O2
+                             (model/share/transport_share.c).  Le leaves out the attachments
+                             (the energy the attached electrons carry away is in W_e e_e);
+                             the comment above each routine gives its fit settings and errors.
+                             Lines are at most 110 characters (CFDWARP's indent -l110); the
+                             knots are listed across, as many per line as fit (at most 9), in
+                             columns as wide as the widest knot, the same in both arrays.
+                             Each routine clamps its argument to the knot range and returns
+                             exp() of the spline in one line, with no local variable
+report.pdf                   the two-page report (report.tex)
+EoverN.pdf Te.pdf mueN.pdf   the five splines as stand-alone figures for papers: one panel (no
+zetav.pdf Le.pdf             error panel), one journal column (8.5 cm) wide, 8 pt Arial, legend
+                             inside the axes (drift-tube data in E/N, Te and mueN); Arial is
+                             taken from the system (Liberation Sans if it is missing)
+
+Written by make on the way to report.pdf, and deleted when make ends
+bolsigminus_runs.txt         E/N, Te, <eps>, mue*N, De*N, zetav, Le, A30 for every run
+report_*.pdf, errors.tex,    the figures without legend and the shared legend (report_legend.pdf),
+knots.tex                    as placed in report.pdf, the maximum spline errors and the knot table
+A second make does not remake them unless report.pdf is out of date.  To keep one, name it:
+  make errors.tex knots.tex  (the named files are kept)
+
+Needs bolsigminus (BOLSIG+), pdflatex and python 3.9 or newer with numpy, scipy and matplotlib
+(requirements.txt).  make checks the python before it starts and, if a package is missing,
+says how to install it.  Other locations or a separate environment:
+  python3 -m venv $HOME/eimpact-venv
+  $HOME/eimpact-venv/bin/pip install -r requirements.txt
+  make PYTHON=$HOME/eimpact-venv/bin/python BOLSIG=/path/to/bolsigminus
+Tested with python 3.11 + numpy 1.24.2, scipy 1.10.1, matplotlib 3.6.3 (CLEO).  The fits are
+least-squares optimizations, so another numpy, scipy or BLAS can move knots in their last
+digits, or make another starting placement win (see N2/README for the N2 splines across three
+python versions).
+A full make takes about 3 minutes (bolsigminus 10 s, fits 2.5 min on 10 cores).  The five
+fits run at once: each fit tries 8 or 12 starting knot placements, and these run in parallel
+on NPROC worker processes (default 15; make NPROC=4 for fewer, NPROC=1 for one core).  The
+knots do not depend on NPROC.  Plain make and make -j give the same result.
+bolsigminus prints nothing to the terminal while it runs; bolsigminus.screen shows its
+progress and is removed when the run succeeds.  The runs marked "Failed" there, from 10628 Td
+up (58 runs, 34 of them below Te = 1e7 K), are the runaway runs: they are expected and kept.
+make stops only if FINISHED is missing or bolsigminus.dat was not written; it then prints the
+last lines of bolsigminus.screen and keeps that file.

@@ -1,0 +1,55 @@
+/NOSCREEN
+CLEARCOLLISIONS
+
+/ 1. Load the Cross Sections
+READCOLLISIONS
+cross_sections.txt    / File
+O2                   / Species (Ensure this exactly matches the target name in your txt file)
+1                    / Extrapolate: 0=No, 1=Yes
+
+/ 2. Define the Base Physical & Numerical Conditions
+CONDITIONS
+10.        / Electric field / N (Td) - Note: Will be overridden by RUNSERIES
+0.         / Angular field frequency / N (m3/s)
+0.         / Cosine of E-B field angle
+300.       / Gas temperature (K)
+300.       / Excitation temperature (K)
+0.         / Transition energy (eV)
+0.         / Ionization degree (0 = No Coulomb collisions)
+3e22       / Gas particle density (1/m3)
+1.         / Ion charge parameter
+1.         / Ion/neutral mass ratio
+0          / e-e momentum effects: 0=No, 1=Yes
+1          / Energy sharing: 1=Equal, 2=One takes all
+1          / Growth: 1=Temporal, 2=Spatial, 3=Not included, 4=Grad-n expansion
+0.         / Maxwellian mean energy (eV)
+200        / # of grid points
+0          / Manual grid: 0=No, 1=Linear, 2=Parabolic
+200.       / Manual maximum energy (eV)
+1e-10      / Precision
+1e-4       / Convergence
+1000       / Maximum # of iterations
+1.0        / Gas composition fractions (e.g., 100% of the target gas)
+1          / Normalize composition to unity: 0=No, 1=Yes
+
+CLEARRUNS
+
+/ 3. Sweep E/N over your desired range
+RUNSERIES
+1          / Variable: 1=E/N, 2=Mean energy, 3=Maxwellian energy
+0.0003 100000.  / Min Max (Define your E/N range in Td here)
+500        / Number of grid points for the sweep
+3          / Type: 1=Linear, 2=Quadratic, 3=Exponential
+
+/ 4. Export the Data
+SAVERESULTS
+bolsigminus.dat  / Output file name
+4          / Format: 4=E/N (Organizes rows by E/N value)
+1          / Conditions: 0=No, 1=Yes
+1          / Transport coefficients (Outputs Mean Energy and Mobility*N): 1=Yes
+1          / Rate coefficients (Outputs Ionization rate coefficient): 1=Yes
+1          / Reverse rate coefficients: 0=No
+1          / Energy loss coefficients: 0=No
+0          / Distribution function: 0=No
+0          / Skip failed runs: 0=No, 1=Yes
+END

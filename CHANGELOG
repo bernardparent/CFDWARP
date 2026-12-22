@@ -7,6 +7,23 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 22b
+  * new O2 electron swarm splines found with bolsigminus (BOLSIG+), as functions of Te: E/N,
+    Te(E/N), mueN, and the new energy loss fraction to vibration zetav and electron inelastic
+    energy loss rate Le (net of superelastics, attachment excluded); their documentation and the
+    scripts that make them are in model/thermo/doc/O2, which works as model/thermo/doc/N2 does
+  * in /model/thermo/_generic/electronimpact.c
+    - added _zetav_from_Te_O2(): O2 energy loss fraction to vibration as a function of Te
+    - added _Le_from_Te_O2(): O2 electron inelastic energy loss rate (W m3) as a function of Te
+    - in _EoverN_from_Te_O2(), new spline from the bolsigminus runs (11 knots)
+    - in _Te_from_EoverN_O2(), new spline from the bolsigminus runs (10 knots)
+    - in _zetavk_from_Te(), O2 now uses its own value
+    - in _Lek_from_Te(), O2 now uses its own value
+  * in /model/share/transport_share.c
+    - in _mueN_O2(), new spline from the bolsigminus runs (9 knots)
+  * /model/thermo/doc/O2/ (new directory): bolsigminus.txt, cross_sections.txt,
+    experimental_data.txt, requirements.txt, runs.py, Makefile, README and report.tex
+
 2026 DEC 22a
   * with DISTMPI, IMAF no longer hangs at the first iteration when a cut falls between an EM
     field boundary node and an inner node, as happened with some -dom splits and, since 26dec18a,
