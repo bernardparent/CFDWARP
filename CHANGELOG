@@ -7,6 +7,23 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 23a
+  * new Ar electron swarm splines found with bolsigminus (BOLSIG+) from the Hayashi cross
+    sections, as functions of Te: E/N, Te(E/N), mueN, and the new electron inelastic energy loss
+    rate Le (net of superelastics); Ar has no vibration, so its zetav is zero; their documentation
+    and the scripts that make them are in model/thermo/doc/Ar, which works as model/thermo/doc/N2
+    does, with four splines instead of five
+  * in /model/thermo/_generic/electronimpact.c
+    - added _Le_from_Te_Ar(): Ar electron inelastic energy loss rate (W m3) as a function of Te
+    - in _EoverN_from_Te_Ar(), new spline from the bolsigminus runs (14 knots)
+    - in _Te_from_EoverN_Ar(), new spline from the bolsigminus runs (10 knots)
+    - in _zetavk_from_Te(), Ar now gives zero, instead of the N2 value
+    - in _Lek_from_Te(), Ar now uses its own value, instead of the N2 value
+  * in /model/share/transport_share.c
+    - in _mueN_Ar(), new spline from the bolsigminus runs (12 knots)
+  * /model/thermo/doc/Ar/ (new directory): bolsigminus.txt, cross_sections.txt,
+    experimental_data.txt, requirements.txt, runs.py, Makefile, README and report.tex
+
 2026 DEC 22c
   * with DISTMPI and several threads per rank, IMAF no longer hangs after a few hundred iterations:
     its line solves along i, j and k are made in 8 batches of lines, with one message per

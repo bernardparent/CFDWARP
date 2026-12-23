@@ -1,0 +1,23 @@
+% Ar electron swarm splines: the figure (page 1) and the knot table (page 2).  Built by make (needs
+% report_EoverN.pdf ... report_Le.pdf (the figures without legend), report_legend.pdf, errors.tex
+% and knots.tex, all written by plots.py and deleted by make once report.pdf is built).
+\documentclass[11pt]{article}
+\usepackage[letterpaper,margin=0.6in]{geometry}
+\usepackage{graphicx}
+\usepackage{subfigure}
+\usepackage{booktabs}
+\usepackage{threeparttable}
+\pagestyle{empty}
+\begin{document}
+\input{errors.tex}%
+\begin{figure}[p]
+\centering
+\subfigure[]{\includegraphics{report_EoverN.pdf}}\hfill
+\subfigure[]{\includegraphics{report_Te.pdf}}\\
+\subfigure[]{\includegraphics{report_mueN.pdf}}\hfill
+\subfigure[]{\includegraphics{report_Le.pdf}}\\
+\includegraphics{report_legend.pdf}
+\caption{Ar electron swarm splines (make writes them as C routines in splines.c; Table 1 gives their knots): (a) $E^\star(T_{\rm e})$, (b) $T_{\rm e}(E^\star)$, (c) $\mu_{\rm e}^\star N$ and (d) $L_{\rm e}$, the net inelastic energy loss (electronic excitation and ionization; Ar has no vibration, so $\zeta_{\rm v}=0$). BOLSIG+ runs (bolsigminus.txt, cross\_sections.txt), splines and spline error (lower panels). Maximum spline errors: \ArErrEoverN\%, \ArErrTe\%, \ArErrmueN\% and \ArErrLe\%. Room-temperature drift-tube data (Dutton, IST-Lisbon, LAPLACE and UNAM databases, experimental\_data.txt) are placed at $T_{\rm e}$ through the runs.}
+\end{figure}
+\input{knots.tex}%
+\end{document}

@@ -1105,43 +1105,21 @@ static double _mueN_CO(double Te){
 }
 
 static double _mueN_Ar(double Te){
-  double mueN_Ar;
-  /* Obtained with bolsigminus (ver 07/2024) at 300 K using HAYASHI LXCat database cross sections */
   /* log K */
-  double Te_control[] = 
-  { 
-    5.703783,
-    5.778725,
-    7.152805,
-    8.576498,
-    9.914697,
-    10.54284,
-    10.65313,
-    10.84907,
-    12.04536,
-    13.78325,
-    16.1181
+  double Te_control[] =
+  {
+    5.703793,  5.83052, 6.882104, 7.530838,  8.28337, 9.854266, 10.53603, 10.67587, 10.80578,
+    12.05185, 13.86574,  16.1181
   };
-  /* log m^-1 V^-1 s^-1*/
-  double mueN_control[] = 
-  { 
-    60.0098,
-    60.13326,
-    60.41516,
-    58.24205,
-    56.17672,
-    55.18129,
-    55.17569,
-    54.98566,
-    54.68283,
-    54.32333,
-    54.28698
+  /* log m^-1 V^-1 s^-1 */
+  double mueN_control[] =
+  {
+    60.03216,  60.1483, 60.42908, 60.15472, 58.75556, 56.27905, 55.19861, 55.17379, 55.02969,
+    54.68354, 54.31664, 54.28782
   };
-  
   int N = sizeof(Te_control)/sizeof(Te_control[0]);
-  Te=min(Te_control[N-1],max(log( Te ),Te_control[0]));
-  mueN_Ar = EXM_f_from_monotonespline(N, Te_control, mueN_control, Te);
-  return(exp( mueN_Ar ));
+  Te = min(Te_control[N-1], max(log(Te), Te_control[0]));
+  return(exp(EXM_f_from_monotonespline(N, Te_control, mueN_control, Te)));
 }
 
 double _mueNk_from_Te_ParentMacheret(long spec, double Te){

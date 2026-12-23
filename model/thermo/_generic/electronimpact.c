@@ -1852,85 +1852,57 @@ static double _Te_from_EoverN_CO_Morgan(double EoverN){
 }
 
 static double _EoverN_from_Te_Ar(double Te){
-  double EoverN;
-  /* Obtained with bolsigminus (ver 07/2024) at 300 K using HAYASHI LXCat database cross sections */
   /* log K */
-  double Te_data[] = 
-  { 
-    5.714736,
-    5.724737,
-    5.821697,
-    5.936473,
-    7.50369,
-    8.459287,
-    10.24293,
-    10.5646,
-    10.59358,
-    10.72446,
-    10.95497,
-    11.13316,
-    12.53922,
-    15.71263
+  double Te_data[] =
+  {
+     5.737049,  5.797092,  5.930586,   7.49323,  8.520053,  10.17955,  10.54927,  10.59006,  10.71528,
+     10.92649,  11.22713,  11.48904,  13.06749,   16.1181
   };
-  /* log Vm^2*/
-  double EoverN_data[] = 
-  { 
-    -56.44662,
-    -56.14591,
-    -55.39432,
-    -55.11583,
-    -53.51092,
-    -51.20634,
-    -47.41933,
-    -46.58656,
-    -46.43501,
-    -44.92581,
-    -43.21036,
-    -42.50373,
-    -40.48694,
-    -38.38584
+  /* log Vm^2 */
+  double EoverN_data[] =
+  {
+    -55.92088, -55.47203, -55.13177, -53.52861, -51.05085, -47.56926, -46.64783, -46.45423, -45.02991,
+    -43.36043, -42.24447, -41.71803, -40.02598, -38.18856
   };
-  
   int N = sizeof(Te_data)/sizeof(Te_data[0]);
-  Te = ( min( Te_data[N-1], max( log( Te ), Te_data[0] ) ) );
-  EoverN = exp( EXM_f_from_monotonespline(N, Te_data, EoverN_data, Te) );
-  return(EoverN);
+  Te = min(Te_data[N-1], max(log(Te), Te_data[0]));
+  return(exp(EXM_f_from_monotonespline(N, Te_data, EoverN_data, Te)));
 }
 
 static double _Te_from_EoverN_Ar(double EoverN){
-  double Te;
-  /* Obtained with bolsigminus (ver 07/2024) at 300 K using HAYASHI LXCat database cross sections */
-  /* log Vm^2*/
-  double EoverN_data[] = 
-  { 
-    -60.8717,
-    -56.49813,
-    -55.01365,
-    -53.81372,
-    -51.0646,
-    -46.72309,
-    -42.0316,
-    -39.5899,
+  /* log Vm^2 */
+  double EoverN_data[] =
+  {
+    -59.86722, -56.53881, -54.97966, -53.80434, -51.40361, -46.75284, -46.73285, -41.80632, -39.49757,
     -38.18856
   };
   /* log K */
-  double Te_data[] = 
-  { 
-    5.703783,
-    5.732522,
-    5.989527,
-    7.284503,
-    8.491889,
-    10.50744,
-    11.29055,
-    13.65063,
-    16.1435
+  double Te_data[] =
+  {
+     5.703793,  5.703794,  6.011223,  7.294152,  8.362263,   10.5163,  10.52225,  11.43402,  13.77018,
+     16.11809
   };
-
   int N = sizeof(EoverN_data)/sizeof(EoverN_data[0]);
-  EoverN = ( min( EoverN_data[N-1], max( log( EoverN) , EoverN_data[0] ) ) );
-  Te = exp( EXM_f_from_monotonespline(N, EoverN_data, Te_data, EoverN) );
-  return(Te);
+  EoverN = min(EoverN_data[N-1], max(log(EoverN), EoverN_data[0]));
+  return(exp(EXM_f_from_monotonespline(N, EoverN_data, Te_data, EoverN)));
+}
+
+static double _Le_from_Te_Ar(double Te){
+  /* log K */
+  double Te_control[] =
+  {
+     10.00072,  10.03636,  10.10917,  10.21502,  10.34495,  10.60608,  10.66405,  10.85713,  11.06561,
+     11.38715,  13.05453,  16.05245
+  };
+  /* log W m^3 */
+  double Le_control[] =
+  {
+    -114.4737, -110.1066, -102.6037, -94.59776, -88.38122, -81.30093, -79.45056, -75.97109, -74.05544,
+    -72.60934, -70.24965, -69.63395
+  };
+  int N = sizeof(Te_control)/sizeof(Te_control[0]);
+  Te = min(Te_control[N-1], max(log(Te), Te_control[0]));
+  return(exp(EXM_f_from_monotonespline(N, Te_control, Le_control, Te)));
 }
 
 double _EoverNk_from_Te(long spec, double Te){
@@ -2078,6 +2050,9 @@ double _zetavk_from_Te(long spec, double Te){
     case SMAP_O2:
       zetav=_zetav_from_Te_O2(Te);
     break;
+    case SMAP_Ar:
+      zetav=0.0;
+    break;
     default:
       zetav=_zetav_from_Te_N2(Te);
   }
@@ -2094,6 +2069,9 @@ double _Lek_from_Te(long spec, double Te){
     break;
     case SMAP_O2:
       Le=_Le_from_Te_O2(Te);
+    break;
+    case SMAP_Ar:
+      Le=_Le_from_Te_Ar(Te);
     break;
     default:
       Le=_Le_from_Te_N2(Te);
