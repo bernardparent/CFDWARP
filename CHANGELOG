@@ -7,6 +7,29 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 22c
+  * with DISTMPI and several threads per rank, IMAF no longer hangs after a few hundred iterations:
+    its line solves along i, j and k are made in 8 batches of lines, with one message per
+    neighbouring rank, batch and direction, all sent and received by the master thread outside
+    the OpenMP loops, instead of one blocking message per line from within each thread; the result
+    is unchanged; ADI, DDADI, IMAFk and IMAFi are unchanged; this works around a bug in the MPI
+    library (OpenMPI 4.1.4 loses some messages when several threads call MPI at once), not in
+    CFDWARP; comments above sweep_with_1D_segments_TDMA_emfield() explain how to revert it
+  * in /cycle/share/cycle_share.c
+    - added sweep_with_1D_segments_TDMA_emfield(): solves the TDMA of every segment of an EM field
+      sweep, exchanging the values at the rank boundaries batch by batch from the master thread
+  * in /cycle/share/cycle_share.h
+    - added sweep_with_1D_segments_TDMA_emfield(): prototype, with DISTMPI
+  * in /cycle/tsemf/_AF/tsemf.c
+    - added setup_TDMA_emfield_IMAF(): sets up the TDMA of one flux along a segment; this code is
+      moved unchanged from the IMAF segment update
+    - added use_TDMA_emfield_IMAF(): stores the TDMA solution of one flux in dUstaremfield; this
+      code is moved unchanged from the IMAF segment update
+    - in update_dUstar_emfield_IMAF(), the TDMA of each flux is set up and its solution stored by
+      the two new functions
+    - in update_U_emfield_IMAF(), with DISTMPI, the line solves are made by the new batched sweep
+      of cycle_share.c
+
 2026 DEC 22b
   * new O2 electron swarm splines found with bolsigminus (BOLSIG+), as functions of Te: E/N,
     Te(E/N), mueN, and the new energy loss fraction to vibration zetav and electron inelastic

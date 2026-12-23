@@ -151,6 +151,13 @@ void read_UpdateEMField_arguments(char **argum, SOAP_codex_t *codex, gl_t *gl);
 
 void solve_TDMA_emfield(np_t *np, gl_t *gl, long theta, long ls, long le, 
                         int TYPELEVEL, EXM_tdmaline_t *tdma, long numlines);
+
+#ifdef DISTMPI
+void sweep_with_1D_segments_TDMA_emfield(np_t *np, gl_t *gl, zone_t zone,
+                         long setup_TDMA(np_t *, gl_t *, long, long, long, long, EXM_tdmaline_t *),
+                         void use_TDMA(np_t *, gl_t *, long, long, long, long, EXM_tdmaline_t *),
+                         int sweeptype, int TYPELEVEL, bool is_node_valid_local(np_t, int));
+#endif
 #endif
 
 

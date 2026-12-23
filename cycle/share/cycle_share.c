@@ -2598,4 +2598,335 @@ void solve_TDMA_emfield(np_t *np, gl_t *gl, long theta, long ls, long le, int TY
   EXM_solve_TDMA(tdma, numlines);
 #endif
 }
+
+
+#ifdef DISTMPI
+/* Lines crossing rank boundaries are solved in TDMA_EMFIELD_NUMBATCH batches, so that ranks along a line overlap.
+   The batch of a line is set by its position among the lines of the zone; ranks that share a face have the same lines. */
+#define TDMA_EMFIELD_NUMBATCH 8
+#define TDMA_EMFIELD_TAG 46000
+/* each value exchanged is the 4 doubles of a tdma line followed by the _ai_all index of its node, as a check */
+#define TDMA_EMFIELD_MSGSIZE 5
+
+typedef struct {
+  long ls,le,numlines,batch;
+  long iddown,idup,idls,idle; /* _ai_all of the node before ls, after le, of ls and of le */
+  int peerdown,peerup;        /* index in the down/up peer lists of the rank owning the node before ls / after le, or -1 */
+  long posdown,posup;         /* position of this line in the messages exchanged with peerdown / peerup */
+  EXM_tdmaline_t *tdma;
+} tdmasegment_t;
+
+
+/* Same as sweep_with_1D_segments() with funct=setup_TDMA+solve_TDMA_emfield()+use_TDMA, but all MPI calls are made by
+   the master thread outside the OpenMP loops, with one message per neighbouring rank, batch of lines and direction.
+   It gives the same result as solve_TDMA_emfield().
+   Why: this is a workaround for a bug in the MPI library, not in CFDWARP. With OpenMPI 4.1.4 (MPI_THREAD_MULTIPLE granted),
+   when several threads of a rank call solve_TDMA_emfield() at once, some messages are sent and their receives posted but
+   they are never delivered, and IMAF hangs after a few hundred iterations. The message logic of solve_TDMA_emfield() is
+   correct, so a better MPI library may not need this. To run all setups, then all MPI exchanges, then all stores, the IMAF
+   code before and after the solve had to be split into setup_TDMA_emfield_IMAF() and use_TDMA_emfield_IMAF() (tsemf.c).
+   To revert to the previous algorithm: in update_U_emfield_IMAF() (cycle/tsemf/_AF/tsemf.c), remove the DISTMPI branch
+   that calls this function, so that sweep_with_1D_segments() with update_dUstar_emfield_IMAF() is used also with DISTMPI. */
+void sweep_with_1D_segments_TDMA_emfield(np_t *np, gl_t *gl, zone_t zone,
+                         long setup_TDMA(np_t *, gl_t *, long, long, long, long, EXM_tdmaline_t *),
+                         void use_TDMA(np_t *, gl_t *, long, long, long, long, EXM_tdmaline_t *),
+                         int sweeptype, int TYPELEVEL, bool is_node_valid_local(np_t, int)){
+  long i,j,k,l,cnt,cntline,numline,numseg,numsegline,flux,numbatch,b,p,numpeerdown,numpeerup,numreq,theta;
+  long *cntdown,*cntup,*segline;
+  int *peerdown,*peerup,thisrank,rank;
+  bool EXPLICIT,ERROR;
+  segmentarg_t *segarg;
+  tdmasegment_t *seg;
+  double **bufrecvfwd,**bufrecvbwd,**bufsendfwd,**bufsendbwd;
+  MPI_Request *reqrecvfwd,*reqrecvbwd,*reqsend;
+
+  assert(is_zone_in_zone(zone,gl->domain_all));
+  MPI_Comm_rank(MPI_COMM_WORLD, &thisrank);
+  EXPLICIT=gl->EM_MPIBDRY_EXPLICIT;
+
+  for (theta=0; theta<nd; theta++){
+    if (!(sweeptype==SWEEPTYPE_IJK || (theta==0 && sweeptype==SWEEPTYPE_I)
+       || (theta==1 && sweeptype==SWEEPTYPE_J) || (theta==2 && sweeptype==SWEEPTYPE_K))) continue;
+
+    /* find the segments, in the same line order as sweep_with_1D_segments(); segline is the line of each segment */
+    segarg=(segmentarg_t *)malloc(sizeof(segmentarg_t));
+    segline=(long *)malloc(sizeof(long));
+    numseg=0;
+    numline=0;
+    for (cnt=0; cnt<2; cnt++){
+      if (cnt==1) {
+        segarg=(segmentarg_t *)realloc(segarg,(numseg+1)*sizeof(segmentarg_t));
+        segline=(long *)realloc(segline,(numseg+1)*sizeof(long));
+      }
+      numseg=0;
+      numline=0;
+      if (theta==0) {
+        for_2DL(j,zone.js,zone.je){
+          for_3DL(k,zone.ks,zone.ke){
+            numsegline=numseg;
+            create_segments(np,gl,0,_ai(gl,zone.is-1,j,k),_ai(gl,zone.ie+1,j,k),NULL,segarg,&numseg,(bool)(cnt==0),TYPELEVEL,is_node_valid_local);
+            if (cnt==1) for (l=numsegline; l<numseg; l++) segline[l]=numline;
+            numline++;
+          }
+        }
+      }
+#ifdef _2DL
+      if (theta==1) {
+        for_1DL(i,zone.is,zone.ie){
+          for_3DL(k,zone.ks,zone.ke){
+            numsegline=numseg;
+            create_segments(np,gl,1,_ai(gl,i,zone.js-1,k),_ai(gl,i,zone.je+1,k),NULL,segarg,&numseg,(bool)(cnt==0),TYPELEVEL,is_node_valid_local);
+            if (cnt==1) for (l=numsegline; l<numseg; l++) segline[l]=numline;
+            numline++;
+          }
+        }
+      }
+#endif
+#ifdef _3DL
+      if (theta==2) {
+        for_1DL(i,zone.is,zone.ie){
+          for_2DL(j,zone.js,zone.je){
+            numsegline=numseg;
+            create_segments(np,gl,2,_ai(gl,i,j,zone.ks-1),_ai(gl,i,j,zone.ke+1),NULL,segarg,&numseg,(bool)(cnt==0),TYPELEVEL,is_node_valid_local);
+            if (cnt==1) for (l=numsegline; l<numseg; l++) segline[l]=numline;
+            numline++;
+          }
+        }
+      }
+#endif
+    }
+
+    /* the ranks owning the node before ls and the node after le of each segment, if those nodes are inner;
+       as in solve_TDMA_emfield(), a segment with no inner node (le before ls) is solved without exchange */
+    seg=(tdmasegment_t *)malloc((numseg+1)*sizeof(tdmasegment_t));
+    peerdown=(int *)malloc(sizeof(int));
+    peerup=(int *)malloc(sizeof(int));
+    numpeerdown=0;
+    numpeerup=0;
+    for (cnt=0; cnt<numseg; cnt++){
+      seg[cnt].ls=segarg[cnt].ls;
+      seg[cnt].le=segarg[cnt].le;
+      seg[cnt].batch=segline[cnt]; /* line number for now */
+      seg[cnt].peerdown=-1;
+      seg[cnt].peerup=-1;
+      cntline=0;
+      for (l=seg[cnt].ls; l!=_l_plus_one(seg[cnt].le,gl,theta); l=_l_plus_one(l,gl,theta)) cntline++;
+      seg[cnt].tdma=(EXM_tdmaline_t *)malloc((cntline+5)*sizeof(EXM_tdmaline_t));
+      if (!EXPLICIT && cntline>0 && is_node_inner(np[_l_minus_one(seg[cnt].ls,gl,theta)],TYPELEVEL)){
+        find_ijk_from_l(gl, _l_minus_one(seg[cnt].ls,gl,theta), &i, &j, &k);
+        seg[cnt].iddown=_ai_all(gl,i,j,k);
+        rank=_node_rank(gl,i,j,k);
+        for (p=0; p<numpeerdown && peerdown[p]!=rank; p++);
+        if (p==numpeerdown) {
+          peerdown=(int *)realloc(peerdown,(numpeerdown+1)*sizeof(int));
+          peerdown[numpeerdown++]=rank;
+        }
+        seg[cnt].peerdown=(int)p;
+        find_ijk_from_l(gl, seg[cnt].ls, &i, &j, &k);
+        seg[cnt].idls=_ai_all(gl,i,j,k);
+      }
+      if (!EXPLICIT && cntline>0 && is_node_inner(np[_l_plus_one(seg[cnt].le,gl,theta)],TYPELEVEL)){
+        find_ijk_from_l(gl, _l_plus_one(seg[cnt].le,gl,theta), &i, &j, &k);
+        seg[cnt].idup=_ai_all(gl,i,j,k);
+        rank=_node_rank(gl,i,j,k);
+        for (p=0; p<numpeerup && peerup[p]!=rank; p++);
+        if (p==numpeerup) {
+          peerup=(int *)realloc(peerup,(numpeerup+1)*sizeof(int));
+          peerup[numpeerup++]=rank;
+        }
+        seg[cnt].peerup=(int)p;
+        find_ijk_from_l(gl, seg[cnt].le, &i, &j, &k);
+        seg[cnt].idle=_ai_all(gl,i,j,k);
+      }
+    }
+    free(segarg);
+    free(segline);
+    for (p=0; p<numpeerdown; p++) if (peerdown[p]==thisrank) fatal_error("Rank %d is its own neighbour in sweep_with_1D_segments_TDMA_emfield().",thisrank);
+    for (p=0; p<numpeerup; p++) if (peerup[p]==thisrank) fatal_error("Rank %d is its own neighbour in sweep_with_1D_segments_TDMA_emfield().",thisrank);
+
+    /* batches: only needed if this rank exchanges with another one along theta */
+    if (numpeerdown+numpeerup>0) numbatch=TDMA_EMFIELD_NUMBATCH; else numbatch=1;
+    for (cnt=0; cnt<numseg; cnt++) seg[cnt].batch=(seg[cnt].batch*numbatch)/max(1,numline);
+
+    /* position of each line in the message of its batch and peer */
+    cntdown=(long *)calloc(numbatch*numpeerdown+1,sizeof(long));
+    cntup=(long *)calloc(numbatch*numpeerup+1,sizeof(long));
+    for (cnt=0; cnt<numseg; cnt++){
+      b=seg[cnt].batch;
+      if (seg[cnt].peerdown>=0) seg[cnt].posdown=cntdown[b*numpeerdown+seg[cnt].peerdown]++;
+      if (seg[cnt].peerup>=0) seg[cnt].posup=cntup[b*numpeerup+seg[cnt].peerup]++;
+    }
+    bufrecvfwd=(double **)malloc((numbatch*numpeerdown+1)*sizeof(double *));
+    bufsendbwd=(double **)malloc((numbatch*numpeerdown+1)*sizeof(double *));
+    bufrecvbwd=(double **)malloc((numbatch*numpeerup+1)*sizeof(double *));
+    bufsendfwd=(double **)malloc((numbatch*numpeerup+1)*sizeof(double *));
+    for (cnt=0; cnt<numbatch*numpeerdown; cnt++){
+      bufrecvfwd[cnt]=(double *)malloc((cntdown[cnt]*TDMA_EMFIELD_MSGSIZE+1)*sizeof(double));
+      bufsendbwd[cnt]=(double *)malloc((cntdown[cnt]*TDMA_EMFIELD_MSGSIZE+1)*sizeof(double));
+    }
+    for (cnt=0; cnt<numbatch*numpeerup; cnt++){
+      bufrecvbwd[cnt]=(double *)malloc((cntup[cnt]*TDMA_EMFIELD_MSGSIZE+1)*sizeof(double));
+      bufsendfwd[cnt]=(double *)malloc((cntup[cnt]*TDMA_EMFIELD_MSGSIZE+1)*sizeof(double));
+    }
+    reqrecvfwd=(MPI_Request *)malloc((numbatch*numpeerdown+1)*sizeof(MPI_Request));
+    reqrecvbwd=(MPI_Request *)malloc((numbatch*numpeerup+1)*sizeof(MPI_Request));
+    reqsend=(MPI_Request *)malloc((numbatch*(numpeerdown+numpeerup)+1)*sizeof(MPI_Request));
+
+    for (flux=0; flux<nfe; flux++){
+      /* set up the TDMA of every segment */
+#ifdef OPENMPTHREADS
+#pragma omp parallel for private(cnt) schedule(dynamic)
+#endif
+      for (cnt=0; cnt<numseg; cnt++){
+        seg[cnt].numlines=setup_TDMA(np,gl,theta,seg[cnt].ls,seg[cnt].le,flux,seg[cnt].tdma);
+      }
+
+      if (EXPLICIT) {
+        /* no coupling across ranks (-nib): plain TDMA on each segment */
+#ifdef OPENMPTHREADS
+#pragma omp parallel for private(cnt) schedule(dynamic)
+#endif
+        for (cnt=0; cnt<numseg; cnt++) EXM_solve_TDMA(seg[cnt].tdma, seg[cnt].numlines);
+      } else {
+        /* post all receives */
+        for (b=0; b<numbatch; b++){
+          for (p=0; p<numpeerdown; p++){
+            cnt=b*numpeerdown+p;
+            reqrecvfwd[cnt]=MPI_REQUEST_NULL;
+            if (cntdown[cnt]>0) MPI_Irecv(bufrecvfwd[cnt],cntdown[cnt]*TDMA_EMFIELD_MSGSIZE,MPI_DOUBLE,peerdown[p],
+                                          TDMA_EMFIELD_TAG+100*theta+2*b,MPI_COMM_WORLD,&reqrecvfwd[cnt]);
+          }
+          for (p=0; p<numpeerup; p++){
+            cnt=b*numpeerup+p;
+            reqrecvbwd[cnt]=MPI_REQUEST_NULL;
+            if (cntup[cnt]>0) MPI_Irecv(bufrecvbwd[cnt],cntup[cnt]*TDMA_EMFIELD_MSGSIZE,MPI_DOUBLE,peerup[p],
+                                        TDMA_EMFIELD_TAG+100*theta+2*b+1,MPI_COMM_WORLD,&reqrecvbwd[cnt]);
+          }
+        }
+        numreq=0;
+        ERROR=FALSE;
+
+        /* forward elimination, batch by batch: receive tdma[0] from the rank below, eliminate,
+           send tdma[numlines-2] to the rank above */
+        for (b=0; b<numbatch; b++){
+          if (numpeerdown>0) MPI_Waitall(numpeerdown,&reqrecvfwd[b*numpeerdown],MPI_STATUSES_IGNORE);
+#ifdef OPENMPTHREADS
+#pragma omp parallel for private(cnt) schedule(dynamic)
+#endif
+          for (cnt=0; cnt<numseg; cnt++){
+            EXM_tdmaline_t *tdma;
+            double *buf,tmp;
+            long line,m,numlines;
+            if (seg[cnt].batch==b){
+              tdma=seg[cnt].tdma;
+              numlines=seg[cnt].numlines;
+              if (seg[cnt].peerdown>=0){
+                buf=&(bufrecvfwd[b*numpeerdown+seg[cnt].peerdown][seg[cnt].posdown*TDMA_EMFIELD_MSGSIZE]);
+                if ((long)buf[4]!=seg[cnt].iddown) ERROR=TRUE;
+                for (m=0; m<4; m++) tdma[0].val[m]=buf[m];
+                assert(tdma[0].val[0]==0.0);
+              }
+              for (line=0; line<numlines-1; line++){
+                assert(tdma[line].val[1]!=0.0);
+                tmp = -(tdma[line+1].val[0] / tdma[line].val[1]);
+                for (m = 1; m <= 2; m++)
+                  tdma[line+1].val[m - 1] += tdma[line].val[m] * tmp;
+                tdma[line+1].val[3] += tdma[line].val[3] * tmp;
+                tdma[line+1].val[0] = 0.0;
+              }
+              if (seg[cnt].peerup>=0){
+                buf=&(bufsendfwd[b*numpeerup+seg[cnt].peerup][seg[cnt].posup*TDMA_EMFIELD_MSGSIZE]);
+                for (m=0; m<4; m++) buf[m]=tdma[numlines-2].val[m];
+                buf[4]=(double)seg[cnt].idle;
+              }
+            }
+          }
+          if (ERROR) fatal_error("Line mismatch in the forward exchange of sweep_with_1D_segments_TDMA_emfield().");
+          for (p=0; p<numpeerup; p++){
+            cnt=b*numpeerup+p;
+            if (cntup[cnt]>0) MPI_Isend(bufsendfwd[cnt],cntup[cnt]*TDMA_EMFIELD_MSGSIZE,MPI_DOUBLE,peerup[p],
+                                        TDMA_EMFIELD_TAG+100*theta+2*b,MPI_COMM_WORLD,&reqsend[numreq++]);
+          }
+        }
+
+        /* back substitution, batch by batch: receive tdma[numlines-1] from the rank above, back substitute,
+           send tdma[1] to the rank below */
+        for (b=0; b<numbatch; b++){
+          if (numpeerup>0) MPI_Waitall(numpeerup,&reqrecvbwd[b*numpeerup],MPI_STATUSES_IGNORE);
+#ifdef OPENMPTHREADS
+#pragma omp parallel for private(cnt) schedule(dynamic)
+#endif
+          for (cnt=0; cnt<numseg; cnt++){
+            EXM_tdmaline_t *tdma;
+            double *buf;
+            long line,m,numlines;
+            if (seg[cnt].batch==b){
+              tdma=seg[cnt].tdma;
+              numlines=seg[cnt].numlines;
+              if (seg[cnt].peerup>=0){
+                buf=&(bufrecvbwd[b*numpeerup+seg[cnt].peerup][seg[cnt].posup*TDMA_EMFIELD_MSGSIZE]);
+                if ((long)buf[4]!=seg[cnt].idup) ERROR=TRUE;
+                for (m=0; m<4; m++) tdma[numlines-1].val[m]=buf[m];
+                assert(tdma[numlines-1].val[2]==0.0);
+              }
+              for (line=numlines-1; line>0; line--){
+                assert(tdma[line].val[1]!=0.0);
+                tdma[line].val[3] /= tdma[line].val[1];
+                tdma[line].val[1] = 1.0;
+                tdma[line-1].val[3] -= tdma[line].val[3] * tdma[line-1].val[2];
+                tdma[line-1].val[2] = 0.0;
+              }
+              assert(tdma[0].val[1]!=0.0);
+              tdma[0].val[3] /= tdma[0].val[1];
+              tdma[0].val[1] = 1.0;
+              if (seg[cnt].peerdown>=0){
+                buf=&(bufsendbwd[b*numpeerdown+seg[cnt].peerdown][seg[cnt].posdown*TDMA_EMFIELD_MSGSIZE]);
+                for (m=0; m<4; m++) buf[m]=tdma[1].val[m];
+                buf[4]=(double)seg[cnt].idls;
+              }
+            }
+          }
+          if (ERROR) fatal_error("Line mismatch in the backward exchange of sweep_with_1D_segments_TDMA_emfield().");
+          for (p=0; p<numpeerdown; p++){
+            cnt=b*numpeerdown+p;
+            if (cntdown[cnt]>0) MPI_Isend(bufsendbwd[cnt],cntdown[cnt]*TDMA_EMFIELD_MSGSIZE,MPI_DOUBLE,peerdown[p],
+                                          TDMA_EMFIELD_TAG+100*theta+2*b+1,MPI_COMM_WORLD,&reqsend[numreq++]);
+          }
+        }
+        MPI_Waitall(numreq,reqsend,MPI_STATUSES_IGNORE);
+      }
+
+      /* use the solution */
+#ifdef OPENMPTHREADS
+#pragma omp parallel for private(cnt) schedule(dynamic)
+#endif
+      for (cnt=0; cnt<numseg; cnt++){
+        use_TDMA(np,gl,theta,seg[cnt].ls,seg[cnt].le,flux,seg[cnt].tdma);
+      }
+    }
+
+    for (cnt=0; cnt<numbatch*numpeerdown; cnt++){
+      free(bufrecvfwd[cnt]);
+      free(bufsendbwd[cnt]);
+    }
+    for (cnt=0; cnt<numbatch*numpeerup; cnt++){
+      free(bufrecvbwd[cnt]);
+      free(bufsendfwd[cnt]);
+    }
+    for (cnt=0; cnt<numseg; cnt++) free(seg[cnt].tdma);
+    free(bufrecvfwd);
+    free(bufsendbwd);
+    free(bufrecvbwd);
+    free(bufsendfwd);
+    free(reqrecvfwd);
+    free(reqrecvbwd);
+    free(reqsend);
+    free(cntdown);
+    free(cntup);
+    free(peerdown);
+    free(peerup);
+    free(seg);
+  }
+}
+#endif//DISTMPI
 #endif//EMFIELD
