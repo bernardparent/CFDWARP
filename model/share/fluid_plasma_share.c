@@ -643,6 +643,7 @@ void add_TEMODEL_constants_to_codex(SOAP_codex_t *codex){
   SOAP_add_int_to_vars(codex,"TEMODEL_TVEQUILIBRIUM",TEMODEL_TVEQUILIBRIUM);
   SOAP_add_int_to_vars(codex,"TEMODEL_LOCAL",TEMODEL_LOCAL);
   SOAP_add_int_to_vars(codex,"TEMODEL_TRANSPORT_PARENT2024",TEMODEL_TRANSPORT_PARENT2024);
+  SOAP_add_int_to_vars(codex,"TEMODEL_TRANSPORT_PARENT2027",TEMODEL_TRANSPORT_PARENT2027);
   /* deprecated constants: they remain defined so that the deprecation message is given */
   for (cnt=0; cnt<NUMTEMODELDEPRECATED; cnt++)
     SOAP_add_int_to_vars(codex,TEMODELdeprecated[cnt],TEMODEL_DEPRECATED+cnt);
@@ -654,10 +655,11 @@ void read_model_fluid_TEMODEL(SOAP_codex_t *codex){
   gl_t *gl=((readcontrolarg_t *)codex->action_args)->gl;
   find_int_var_from_codex(codex,"TEMODEL",&gl->model.fluid.TEMODEL);
   if (gl->model.fluid.TEMODEL>=TEMODEL_DEPRECATED && gl->model.fluid.TEMODEL<TEMODEL_DEPRECATED+NUMTEMODELDEPRECATED)
-    fatal_error("%s is deprecated since 26nov09a. TEMODEL must be set to TEMODEL_CONSTANT, TEMODEL_TEQUILIBRIUM, TEMODEL_TVEQUILIBRIUM, TEMODEL_LOCAL or TEMODEL_TRANSPORT_PARENT2024.",TEMODELdeprecated[gl->model.fluid.TEMODEL-TEMODEL_DEPRECATED]);
+    fatal_error("%s is deprecated since 26nov09a. TEMODEL must be set to TEMODEL_CONSTANT, TEMODEL_TEQUILIBRIUM, TEMODEL_TVEQUILIBRIUM, TEMODEL_LOCAL, TEMODEL_TRANSPORT_PARENT2024 or TEMODEL_TRANSPORT_PARENT2027.",TEMODELdeprecated[gl->model.fluid.TEMODEL-TEMODEL_DEPRECATED]);
   if (gl->model.fluid.TEMODEL!=TEMODEL_CONSTANT && gl->model.fluid.TEMODEL!=TEMODEL_TEQUILIBRIUM && gl->model.fluid.TEMODEL!=TEMODEL_TVEQUILIBRIUM 
-   && gl->model.fluid.TEMODEL!=TEMODEL_LOCAL && gl->model.fluid.TEMODEL!=TEMODEL_TRANSPORT_PARENT2024)
-    SOAP_fatal_error(codex,"TEMODEL must be set to TEMODEL_CONSTANT, TEMODEL_TEQUILIBRIUM, TEMODEL_TVEQUILIBRIUM, TEMODEL_LOCAL or TEMODEL_TRANSPORT_PARENT2024.");
+   && gl->model.fluid.TEMODEL!=TEMODEL_LOCAL && gl->model.fluid.TEMODEL!=TEMODEL_TRANSPORT_PARENT2024
+   && gl->model.fluid.TEMODEL!=TEMODEL_TRANSPORT_PARENT2027)
+    SOAP_fatal_error(codex,"TEMODEL must be set to TEMODEL_CONSTANT, TEMODEL_TEQUILIBRIUM, TEMODEL_TVEQUILIBRIUM, TEMODEL_LOCAL, TEMODEL_TRANSPORT_PARENT2024 or TEMODEL_TRANSPORT_PARENT2027.");
   if (gl->model.fluid.TEMODEL==TEMODEL_TVEQUILIBRIUM && _numvibspecies()==0)
     SOAP_fatal_error(codex,"TEMODEL_TVEQUILIBRIUM can not be used when no species has vibrationally excited states (VibSpecies();).");
 }
@@ -691,10 +693,41 @@ static void find_Qe_Parent2024(np_t *np, gl_t *gl, long l, double *Qe){
 }
 
 
+/* Parent, Bernard, and Brendan Perry. "Birth-Potential Multigroup Fluid Model for Ballistic Electrons: Breakdown and
+   Cathode Sheath Regimes" (2027), Eq. (Qrelax). Same as TEMODEL_TRANSPORT_PARENT2024 except that the inelastic loss to each
+   neutral species k is Ne*Nk*Lek(Te), with Lek the energy loss rate coefficient of _Lek_from_Te(), instead of being
+   inferred from the swarm balance with E/N(Te) and mueN(Te); no reference temperature Tref is needed */
+static void find_Qe_Parent2027(np_t *np, gl_t *gl, long l, double *Qe){
+  spec_t N,rhok;
+  double T,Te,lnLambda;
+  long spec;
+  for (spec=0; spec<ns; spec++){
+    rhok[spec]=_rhok(np[l],spec);
+    N[spec]=_rhok(np[l],spec)/_m(spec); 
+  }
+  T=_T(np[l],gl);
+  Te=_Te(np[l]);
+  lnLambda=_lnLambda(rhok, Te);
+  *Qe=0.0;
+  for (spec=0; spec<ns; spec++){
+    if (speciestype[spec]==SPECIES_NEUTRAL){
+      *Qe+=N[speceminus]*N[spec]*_Lek_from_Te(spec,Te);
+      *Qe+=3.0*kB*fabs(_C(speceminus))*(Te-T)*rhok[speceminus]*rhok[spec]/(_m(speceminus)*sqr(_m(spec))*_mueNk_from_Te(gl,spec,Te));
+    }
+    if (speciestype[spec]==SPECIES_IONPLUS || speciestype[spec]==SPECIES_IONMINUS){
+      *Qe+=rhok[speceminus]*rhok[spec]*(pow(Te,-0.5)-T*pow(Te,-1.5))*pow(pi*_m(speceminus)/8.0/kB,1.5)*6.0*kB*sqr(_C(spec))*sqr(_C(speceminus))*lnLambda/(powint(pi,3)*sqr(epsilon0*_m(speceminus)*_m(spec)));
+    }
+  }
+}
+
+
 void find_Qe(np_t *np, gl_t *gl, long l, double *Qe){
   switch (gl->model.fluid.TEMODEL){
     case TEMODEL_TRANSPORT_PARENT2024:
       find_Qe_Parent2024(np, gl, l, Qe);
+    break;
+    case TEMODEL_TRANSPORT_PARENT2027:
+      find_Qe_Parent2027(np, gl, l, Qe);
     break;
     default:
       *Qe=0.0;
@@ -715,6 +748,7 @@ void find_Se(np_t *np, gl_t *gl, long l, flux_t S){
 
   switch (gl->model.fluid.TEMODEL){
     case TEMODEL_TRANSPORT_PARENT2024:
+    case TEMODEL_TRANSPORT_PARENT2027:
       find_Qe(np, gl, l, &Qe);
       EdotJe=mue*Ne*_E_dot_Je_over_mueNe(np,gl,l);
 #ifdef _AVERAGEDRATES_FLUID
@@ -816,6 +850,71 @@ static void find_dSe_dU_transport_Parent2024(np_t *np, gl_t *gl, long l, sqmat_t
 }
 
 
+static void find_dSe_dU_transport_Parent2027(np_t *np, gl_t *gl, long l, sqmat_t dSedU){
+  long row,col,flux,spec;
+  double k1,T,Te,dTe,lnLambda;
+  double mueNk,Lek,dLekdTe,Te_pow_m05,Te_pow_m15,Te_pow_m25,fact;
+  spec_t N,rhok;
+  flux_t dTdU,dTedU;
+  for (row=0; row<nf; row++) {
+    for (col=0; col<nf; col++) {
+      dSedU[row][col]=0.0e0;
+    }
+  }
+  for (spec=0; spec<ns; spec++){
+    rhok[spec]=_rhok(np[l],spec);
+    N[spec]=_rhok(np[l],spec)/_m(spec); 
+  }
+  Te=_Te(np[l]);
+  dTe=10.0;
+  T=_T(np[l],gl);
+  find_dT_dU(np[l], gl, dTdU);
+  find_dTe_dU(np[l], gl, dTedU);
+  lnLambda=_lnLambda(rhok, Te);
+  Te_pow_m05=pow(Te,-0.5);
+  Te_pow_m15=pow(Te,-1.5);
+  Te_pow_m25=pow(Te,-2.5);
+  for (spec=0; spec<ns; spec++){
+    if (speciestype[spec]==SPECIES_NEUTRAL){
+      // *Qe+=N[speceminus]*N[spec]*_Lek_from_Te(spec,Te);
+      Lek=_Lek_from_Te(spec,Te);
+      dLekdTe=(_Lek_from_Te(spec,Te+dTe)-_Lek_from_Te(spec,max(Te-dTe,1.0)))/(Te+dTe-max(Te-dTe,1.0));
+      // wrt Te
+      fact=N[speceminus]*N[spec]*dLekdTe;
+      for (flux=0; flux<nf; flux++) dSedU[fluxee][flux]-=fact*dTedU[flux];
+      // wrt rhoe
+      dSedU[fluxee][speceminus]-=N[spec]*Lek/_m(speceminus);
+      // wrt rhok[spec]
+      dSedU[fluxee][spec]-=N[speceminus]*Lek/_m(spec);
+
+      // *Qe+=3.0*kB*fabs(_C(speceminus))*(Te-T)*rhok[speceminus]*rhok[spec]/(_m(speceminus)*sqr(_m(spec))*_mueNk_from_Te(gl,spec,Te));
+      mueNk=_mueNk_from_Te(gl,spec,Te);
+      fact=3.0*kB*fabs(_C(speceminus))*rhok[speceminus]*rhok[spec]/(_m(speceminus)*sqr(_m(spec))*mueNk);
+      // wrt T and Te
+      for (flux=0; flux<nf; flux++) dSedU[fluxee][flux]-=fact*(dTedU[flux]-dTdU[flux]);
+      // wrt rhoe
+      dSedU[fluxee][speceminus]-=3.0*kB*fabs(_C(speceminus))*(Te-T)*rhok[spec]/(_m(speceminus)*sqr(_m(spec))*mueNk);
+      // wrt rhok[spec]
+      dSedU[fluxee][spec]-=3.0*kB*fabs(_C(speceminus))*(Te-T)*rhok[speceminus]/(_m(speceminus)*sqr(_m(spec))*mueNk);
+    }
+    if (speciestype[spec]==SPECIES_IONPLUS || speciestype[spec]==SPECIES_IONMINUS){
+      // *Qe+=rhok[speceminus]*rhok[spec]*(pow(Te,-0.5)-T*pow(Te,-1.5))*k1;
+      k1=pow(pi*_m(speceminus)/8.0/kB,1.5)*6.0*kB*sqr(_C(spec))*sqr(_C(speceminus))*lnLambda/(powint(pi,3)*sqr(epsilon0*_m(speceminus)*_m(spec)));
+      // wrt rhoe
+      dSedU[fluxee][speceminus]-=rhok[spec]*(Te_pow_m05-T*Te_pow_m15)*k1;
+      // wrt rhok[spec]
+      dSedU[fluxee][spec]-=rhok[speceminus]*(Te_pow_m05-T*Te_pow_m15)*k1;
+      // wrt T
+      fact=rhok[speceminus]*rhok[spec]*(-Te_pow_m15)*k1;
+      for (flux=0; flux<nf; flux++) dSedU[fluxee][flux]-=fact*dTdU[flux];
+      // wrt Te
+      fact=rhok[speceminus]*rhok[spec]*(-0.5*Te_pow_m15+1.5*T*Te_pow_m25)*k1;
+      for (flux=0; flux<nf; flux++) dSedU[fluxee][flux]-=fact*dTedU[flux];
+    }
+  }
+}
+
+
 void find_dSe_dU(np_t *np, gl_t *gl, long l, sqmat_t dSedU){
   long row,col;
   long flux;
@@ -828,6 +927,9 @@ void find_dSe_dU(np_t *np, gl_t *gl, long l, sqmat_t dSedU){
   switch (gl->model.fluid.TEMODEL){
     case TEMODEL_TRANSPORT_PARENT2024:
       find_dSe_dU_transport_Parent2024(np,gl,l,dSedU);
+    break;
+    case TEMODEL_TRANSPORT_PARENT2027:
+      find_dSe_dU_transport_Parent2027(np,gl,l,dSedU);
     break;
     case TEMODEL_LOCAL:
       //S[fluxee]=factTesource*_rhok(np[l],speceminus)*(_Te_local(np,gl,l,_T(np[l],gl))-_Te(np[l])); 
@@ -891,6 +993,7 @@ void update_U_ee_from_TEMODEL(np_t *np, gl_t *gl, long l, double rhoe, double ee
       np[l].bs->U[fluxee]=rhoe*_ee_from_Te(_Te_local(np, gl, l,gl->model.fluid.Temin));
     break;
     case TEMODEL_TRANSPORT_PARENT2024:
+    case TEMODEL_TRANSPORT_PARENT2027:
       /* the electron energy is transported: U[fluxee] is the one updated */
     break;
     default:

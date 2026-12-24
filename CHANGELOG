@@ -7,6 +7,41 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 23b
+  * new electron energy model TEMODEL_TRANSPORT_PARENT2027 for the _Navier-Stokes_plasma and
+    _Favre-Reynolds_plasma fluid modules: the bulk electron energy equation of the Birth-Potential
+    paper (Parent and Perry, 2027); it is TEMODEL_TRANSPORT_PARENT2024 with the inelastic loss to
+    each neutral k given by Ne*Nk*Lek(Te) from _Lek_from_Te() (N2 value for the species without an
+    Le spline), instead of the swarm balance with E/N(Te) and mueN(Te); bin/ballisticargon.wrp
+    now uses it
+  * in /model/share/fluid_plasma_share.c
+    - added find_Qe_Parent2027(): energy lost by the bulk electrons with TEMODEL_TRANSPORT_PARENT2027
+    - added find_dSe_dU_transport_Parent2027(): Jacobian of the source term of
+      TEMODEL_TRANSPORT_PARENT2027, with dLek/dTe by central difference
+    - in add_TEMODEL_constants_to_codex(), TEMODEL_TRANSPORT_PARENT2027 is added
+    - in read_model_fluid_TEMODEL(), TEMODEL_TRANSPORT_PARENT2027 is accepted
+    - in find_Qe(), TEMODEL_TRANSPORT_PARENT2027 is added, with the inelastic loss of the paper
+    - in find_Se(), TEMODEL_TRANSPORT_PARENT2027 shares the TEMODEL_TRANSPORT_PARENT2024 branch
+    - in find_dSe_dU(), TEMODEL_TRANSPORT_PARENT2027 is added, with the Jacobian of its source term
+    - in update_U_ee_from_TEMODEL(), TEMODEL_TRANSPORT_PARENT2027 transports the electron energy
+  * in /model/share/fluid_plasma_share.h
+    - TEMODEL_TRANSPORT_PARENT2027 is defined (6)
+  * in /model/fluid/_Navier-Stokes_plasma/fluid.c
+    - in write_model_fluid_template(), TEMODEL_TRANSPORT_PARENT2027 is listed among the options
+  * in /model/fluid/_Favre-Reynolds_plasma/fluid.c
+    - in write_model_fluid_template(), TEMODEL_TRANSPORT_PARENT2027 is listed among the options
+  * in /model/fluid/_Navier-Stokes_plasma/fluid_source.c
+    - in find_Schem(), the energy W_e-*ee of the electrons created and destroyed is added with
+      TEMODEL_TRANSPORT_PARENT2024 only, through a switch on TEMODEL whose default gives zero
+      (with TEMODEL_TRANSPORT_PARENT2027 it is zero, as in the paper)
+    - in find_dSchem_dU(), the Jacobian of W_e-*ee is added with TEMODEL_TRANSPORT_PARENT2024 only
+  * in /model/fluid/_Favre-Reynolds_plasma/fluid_source.c
+    - in find_Schem(), the energy W_e-*ee of the electrons created and destroyed is added with
+      TEMODEL_TRANSPORT_PARENT2024 only, through a switch on TEMODEL whose default gives zero
+      (with TEMODEL_TRANSPORT_PARENT2027 it is zero, as in the paper)
+    - in find_dSchem_dU(), the Jacobian of W_e-*ee is added with TEMODEL_TRANSPORT_PARENT2024 only
+  * in /bin/ballisticargon.wrp, TEMODEL is set to TEMODEL_TRANSPORT_PARENT2027
+
 2026 DEC 23a
   * new Ar electron swarm splines found with bolsigminus (BOLSIG+) from the Hayashi cross
     sections, as functions of Te: E/N, Te(E/N), mueN, and the new electron inelastic energy loss

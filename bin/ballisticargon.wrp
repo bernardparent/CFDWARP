@@ -6,7 +6,7 @@
                       Computational Fluid Dynamics, Waves, Reactions, Plasmas
   _______________________________________________________________________________________________
 
-  Version                          26oct20e
+  Version                          26dec23b
   Compiler                         gcc 12.2.0 with OPENMP threads with assertions
   Compiled on                      Oct 14 2026 at 10:31:57
   Cycle Strategy                   Standard
@@ -221,7 +221,7 @@ Bdry(
 Model(
   NavierStokesPlasma(
     VibSpecies();  {species with vibrationally excited states, e.g. VibSpecies("N2","CO");}
-    TEMODEL=TEMODEL_TRANSPORT_PARENT2024;
+    TEMODEL=TEMODEL_TRANSPORT_PARENT2027;
     TAUVTMODEL=TAUVTMODEL_MILLIKANWHITE;  {TAUVTMODEL_MILLIKANWHITE, TAUVTMODEL_TEQUILIBRIUM}
     QEVMODEL=QEVMODEL_NONE;  {e-V excitation; models other than QEVMODEL_NONE require VibSpecies("N2");}
     VIBDISTTYPE=VIBDISTTYPE_BOLTZMANN;  {distribution of the vibrational states}
@@ -258,7 +258,7 @@ Model(
     RAPCOMP=NO;
     MHDTURB=NO;
     TURBSOURCE=YES;
-    TEMODEL=TEMODEL_TRANSPORT_PARENT2024;
+    TEMODEL=TEMODEL_TRANSPORT_PARENT2027;
     VibSpecies();  {species with vibrationally excited states, e.g. VibSpecies("N2","CO");}
     TAUVTMODEL=TAUVTMODEL_MILLIKANWHITE;  {TAUVTMODEL_MILLIKANWHITE, TAUVTMODEL_TEQUILIBRIUM}
     QEVMODEL=QEVMODEL_NONE;  {e-V excitation; models other than QEVMODEL_NONE require VibSpecies("N2");}

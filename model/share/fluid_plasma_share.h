@@ -39,6 +39,7 @@ double _Vk_drift_perp_to_bdry(np_t *np, gl_t *gl, long lA, long lB, long lC, lon
 #define TEMODEL_TVEQUILIBRIUM 3
 #define TEMODEL_LOCAL 4
 #define TEMODEL_TRANSPORT_PARENT2024 5
+#define TEMODEL_TRANSPORT_PARENT2027 6
 /* the deprecated TEMODELs are given the values TEMODEL_DEPRECATED, TEMODEL_DEPRECATED+1, etc.
    so that the deprecation message can be given */
 #define TEMODEL_DEPRECATED 101
@@ -82,8 +83,8 @@ void find_dQbeam_dU(np_t np, gl_t *gl, flux_t dQbeamdU);
 
    The fluid module must provide:
      - an electron energy equation (fluxee), and in gl->model.fluid: chibmin, INCLUDE_E_EFFECTS_ON_ELECTRON_MOBILITY and
-       the TEMODELs defined above; TEMODEL_TRANSPORT_PARENT2024 transports the
-       electron energy
+       the TEMODELs defined above; TEMODEL_TRANSPORT_PARENT2024 and
+       TEMODEL_TRANSPORT_PARENT2027 transport the electron energy
      - the numpostvarballistic post variables of the groups, placed at the end of those of the fluid module
 
    The transport module must give the ballistic groups no mobility, no thermal conductivity and no viscosity
