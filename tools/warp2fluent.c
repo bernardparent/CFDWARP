@@ -23,15 +23,20 @@ LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 */
 
-/* 
-This tool interpolates solution variables from a CFDWARP interpolation file to the face centers of a FLUENT mesh.
-inputs: CFDWARP interpolation data file and a FLUENT mesh file containing only face center coordinates.
-outputs: A .dat file of interpolated variables to each FLUENT mesh face; and code UDF.c to load the interpolated profiles in the FLUENT GUI
+/*
+This tool couples CFDWARP to Ansys FLUENT through a LINK LAYER: one layer of FLUENT cells (its own
+cell zone) whose centres sit on the CFDWARP node plane that writes the interpolation file, and whose
+whole state is driven to CFDWARP's by penalty sources.  FLUENT's first solved cells, just past the
+link layer, sit on the CFDWARP node plane that reads FLUENT's answer.  The face between the two is
+an ordinary interior face, so the flow may cross it in either direction.
 
-The FLUENT region should be contained or overlap in the CFDWARP domain. Normally, this CFWWARP domain will be an outflow boundary,
-which would be the FLUENT inflow to continue a simulation there.
+inputs: a CFDWARP interpolation file (written by WriteInterpolationFileZone() on the link plane) and
+        the list of FLUENT link-cell centres.
+outputs: warp_output.dat, the CFDWARP state interpolated to those points; UDF.c, which installs it in
+         the link layer (penalty sources) and on the outer face of the layer (profiles); and
+         UDF_fluent2warp.c, which sends FLUENT's first solved cells back to CFDWARP.
 
-To run this tool at each time/pseudotime step for a steady or transient CFDWARP simulation, use WriteInterpolationFileZone() within the control file Cycle() with a system() call.
+The link needs FLUENT's DENSITY-BASED solver.
 */
 
 #include "share.h"
@@ -51,12 +56,12 @@ To run this tool at each time/pseudotime step for a steady or transient CFDWARP 
 #define PROFILENAMELENGTH 256
 
 /* ===========================================================================
-   -exchange : the CFDWARP side of the CFDWARP <-> FLUENT rendezvous. The control 
-    file then reads, for example
+   -exchange : the CFDWARP side of the CFDWARP <-> FLUENT rendezvous. The 
+    CFDWARP control file reads, for example
 
-       WriteInterpolationFileZone("w2f.int", ie,js+1, ie,je-1);
-       system("./warp2fluent -exchange -tent");
-       ReadInterpolationFileZone("f2w.int", ie,js+1, ie,je-1);
+       WriteInterpolationFileZone("w2f.int", ie-1,js, ie-1,je);
+       system("./warp2fluent -exchange");
+       ReadInterpolationFileZone("f2w.int", ie,js, ie,je);
 
     General steps:
 
@@ -68,25 +73,98 @@ To run this tool at each time/pseudotime step for a steady or transient CFDWARP 
 
    All paths are relative to the current directory.
    =========================================================================== */
+#define XDIR     "xchg"                     /* the exchange directory          */
+#define XSTAGED  "f2w.int"                  /* the file Cycle() reads          */
+#define XOUTPUT  "warp_output.dat"          /* the file UDF.c reads            */
+#define XTIMEOUT 600.0                      /* s to wait for FLUENT            */
+#define XPOLL    0.2                        /* s between two looks             */
 static int    EXCHANGE=0;                   /* -exchange given                 */
-static char   XDIR[400]="xchg";             /* -xchg <dir>                     */
-static double XTIMEOUT=600.0;               /* -timeout <s>, was COUPLE_TIMEOUT*/
-static double XPOLL=0.2;                    /* -poll <s>                       */
 static long   XSEQ=0;                       /* this exchange's number n        */
 static int    XDONE=0;                      /* set once step 3 has succeeded   */
-static char   XSTAGED[400]="f2w.int";       /* -staged <file>, what Cycle reads*/
-static int    NOUDF=0;
-static int    ZONEID=15;                    /* -zone <id> -> WARP_ZONE_ID      */
 static int    XINTERVAL=20;                 /* -interval <n> -> WARP_INTERVAL  */
-static int    ZONEID_GIVEN=0;               /* -zone was on the command line   */
-static int    XINTERVAL_GIVEN=0;            /* -interval was on the command line*/
-static char   FLSPEC[500]="";               /* -fluentspecies a,b,c,...        */
+static char   FLSPEC[500]="";               /* -fluentspecies a,b=1e-6,...     */
 static int    TRANSIENT=0;                  /* -transient given                */
-static int    GLOBALDX=0;                   /* -globaldx: keep the old single  */
-                                            /* mean-spacing dx1/dx2 pair       */
+static int    LINKZONE=-1;                  /* -linkzone: FLUENT link cell zone*/
+static long   FLSPEC_NFL=0;                 /* FLUENT species in -fluentspecies*/
+static char   UDSLIST[500]="";              /* -uds a,b,c                      */
+static int    UDSGIVEN=0;                   /* -uds was given                  */
+static int    PSIEPS=0;                     /* -psi epsilon                    */
+/* two optional flags, both off by default.
+     -ri <file>  CFDWARP read nodes (an interpolation file written on them): FLUENT
+                 then sends its state AT those nodes, reconstructed with a gradient
+     -relax a    under-relax the FLUENT answer staged as f2w.int
+*/
+static char   RIFILE[400]="";
+static long   RN_N=0;
+static double *RN_X=NULL;
+static double RELAX=1.0;
+/* The setup call records its -m file name here so that -exchange, which is
+   called without -m, reads the same file (t=2022 post 220). */
+#define XSETUP "warp2fluent.setup"
+
+/* ---------------------------------------------------------------------------
+   Variables beyond the default set (velocity, P, T, species), t=2022 post 161.
+   Every variable of the -ii file, fluid ones first and then the EMField ones,
+   gets a kind:
+     XK_DEFAULT  V[i], P, T, w_*: exchanged as before
+     XK_K        k   -> FLUENT's turbulent kinetic energy, C_K
+     XK_PSI      psi -> FLUENT's specific dissipation rate C_O (KOMEGA models),
+                        or its dissipation rate C_D with -psi epsilon
+     XK_UDS      anything else (Tv, Te, phi, ...) -> FLUENT user-defined scalar
+                 XUDS[], in the order of -uds, or in file order without it
+   When FLUENT does not solve the counterpart (laminar, or fewer UDS), the
+   generated UDF_fluent2warp.c sends instead: T for Tv and Te, since FLUENT's
+   gas is then in thermal equilibrium; CFDWARP's own value across the link
+   (zero gradient) for everything else; and, for the EMField variables when
+   FLUENT carries none of them, no EMField section at all, which CFDWARP's
+   zone read takes as "leave the EMField alone".  A file holding only the
+   default set gives UDFs identical to the ones before this change.
+   --------------------------------------------------------------------------- */
+#define XK_DEFAULT 0
+#define XK_K       1
+#define XK_PSI     2
+#define XK_UDS     3
+#define XVAR_MAX   512
+static long   XN=0;                         /* entries below: all variables    */
+static long   XNFLUID=0;                    /* of which fluid                  */
+static int    XKIND[XVAR_MAX];
+static long   XUDS[XVAR_MAX];               /* FLUENT UDS index, -1 for none   */
+static long   XNEXTRA=0;                    /* entries not XK_DEFAULT          */
+static long   XNUDS=0;                      /* UDS slots used                  */
+
+/* The sweep body of warp_collect_and_write(), as it appears in the generated
+   UDF, serial (begin_c_loop) or parallel (begin_c_loop_int).  It collects
+   FLUENT's FIRST SOLVED CELLS: every fluid cell outside the link zone that
+   shares a face with a cell of the link zone.  That set is found from the mesh
+   connectivity, so it needs no x station and no band, and it is the same set
+   however the interface is curved or the cells are skewed.  The cell-side loop
+   (rather than a loop over the seam faces) collects a cell once even if it
+   touches the link layer through several faces.  begin_c_loop_int in parallel:
+   the exterior cells of a partition are copies of another partition's interior
+   ones and would be collected twice.  The neighbour across a partition boundary
+   is an exterior cell, which is fine: only its thread ID is looked at.  These go
+   through %s, so a %d in them is literal UDF text and is NOT doubled. */
+static const char *SWEEP_CELLS =
+  "  thread_loop_c(t, d) {\n"
+  "    if (!FLUID_THREAD_P(t) || THREAD_ID(t) == WARP_LINK_ZONE) continue;\n"
+  "    %s(c, t) {\n"
+  "      if (warp_touches_link(c, t)) {\n"
+  "        if (warp_nrec < WARP_MAXFACES) {\n"
+  "          if (warp_fill_record(&warp_buf[warp_nrec*WARP_RECLEN], c, t)) warp_nrec++;\n"
+  "          else warp_nbad++;\n"
+  "        } else warp_nover++;\n"
+  "      }\n"
+  "    } %s(c, t)\n"
+  "  }\n";
 /* CFDWARP's own time and dt, out of the -ii header, kept for the clock check
    that -exchange -transient does against FLUENT's answer. */
 static double XWARPTIME=0.0, XWARPDT=0.0;
+/* The -ii nodes and their grid-line vectors, baked into UDF_fluent2warp.c so that
+   the support of every record FLUENT sends back follows the CFDWARP grid where
+   that record is (t=2022 post 163).  Per node: x[nd], dx1[nd], dx2[nd][, dx3[nd]]. */
+static long   WSEED_N=0;
+static int    MATCHED=0;                   /* every link-cell centre is a CFDWARP node */
+static double *WSEED=NULL;
 static int    XCLOCKOK=0;                   /* the two above have been read    */
 static int warp_ieq(const char *a, const char *b) {
   while (*a && *b) {
@@ -99,38 +177,319 @@ static int warp_ieq(const char *a, const char *b) {
   return *a=='\0' && *b=='\0';
 }
 
-/* Index of a CFDWARP species in the FLUENT mixture order given by the flag -fluentspecies */
-static long fluent_species_index(const char *warpname, char *flname, long flsize) {
-  char item[64];
-  const char *p, *s;
-  long idx=0, n;
-  if (flname && flsize>0) flname[0]='\0';
-  if (FLSPEC[0]=='\0') return -1;
-  p = warpname;
-  if (strncmp(p,"w_",2)==0) p += 2;
-  s = FLSPEC;
+/* ===========================================================================
+   Reading the FLUENT boundary point list given by -m.
+
+   The list this tool interpolates to is one point per line and nd coordinates
+   per point.  A mesh generator that also writes the FLUENT mesh can emit
+   exactly that (make_mesh3d.py does), but the file FLUENT itself produces
+   through File -> Export -> Solution Data, ASCII, is the same numbers with a
+   header line, a leading cellnumber/nodenumber column, whatever scalars were
+   asked for, and commas if the comma delimiter was chosen:
+
+     cellnumber,    x-coordinate,    y-coordinate,    z-coordinate,   pressure
+              1, 5.000000075E-02, 2.500000119E-04, 2.500000119E-04, 0.00000E+00
+
+   Stripping that down by hand is both a chore and a silent trap: an extra
+   column does not stop the old bare "%lf %lf %lf" loop, it shifts every point
+   by one field and still parses, and the run that follows is wrong with no
+   complaint anywhere.  So the layout is worked out here and reported.
+
+   Accepted with no flag, in 2D and in 3D:
+     - nd whitespace-separated numbers per line, no header      (as before)
+     - a FLUENT ASCII export, space or comma delimited, with or without
+       scalar columns after the coordinates
+     - nd+1 columns with no header, the first taken as an index
+   Anything else is refused, with a message saying what was found.
+
+   Returns a freshly allocated flat array of nd*(*numpoints) doubles.
+   =========================================================================== */
+#define MESHLINELEN 8192
+#define MESHMAXTOK  512
+
+static int mesh_token_is_number(const char *s) {
+  char *end;
+  if (*s==EOS) return 0;
+  strtod(s,&end);
+  return (end!=s && *end==EOS);
+}
+
+/* Split in place on whitespace and commas.  Returns the number of fields found,
+   which may exceed maxtok; only the first maxtok are stored. */
+static long mesh_split(char *line, char **tok, long maxtok) {
+  long n=0;
+  char *p=line;
+  while (*p!=EOS) {
+    while (*p==' ' || *p=='\t' || *p=='\r' || *p=='\n' || *p==',' || *p==';') p++;
+    if (*p==EOS) break;
+    if (n<maxtok) tok[n]=p;
+    n++;
+    while (*p!=EOS && *p!=' ' && *p!='\t' && *p!='\r' && *p!='\n' && *p!=',' && *p!=';') p++;
+    if (*p!=EOS) { *p=EOS; p++; }
+  }
+  return n;
+}
+
+static double *read_fluent_bdry_mesh(const char *filename, long nd, long *numpoints) {
+  FILE *fp;
+  char line[MESHLINELEN], namecopy[MESHLINELEN];
+  char *tok[MESHMAXTOK], *nametok[MESHMAXTOK];
+  const char *coordname[3]={"x-coordinate","y-coordinate","z-coordinate"};
+  const char *shortname[3]={"x","y","z"};
+  long ntok,nname,ncol=0,nline=0,nheader=0,npt=0,cap=0,dim,l,nignored;
+  long ccol[3],idxcol=-1;
+  int LAYOUTSET=0,NAMESFOUND=0,NODEEXPORT=0,INDEXWARNED=0,COMMAS=0,ALLNUM;
+  double *x=NULL,idx,previdx=0.0;
+
+  for (dim=0; dim<3; dim++) ccol[dim]=-1;
+  fp=fopen(filename,"r");
+  if (!fp) {
+    fprintf(stderr,"\n\nCould not open FLUENT mesh file %s\n\n",filename);
+    exit (EXIT_FAILURE);
+  }
+  while (fgets(line,MESHLINELEN,fp)!=NULL) {
+    nline++;
+    if (strchr(line,'\n')==NULL && !feof(fp)) {
+      fprintf(stderr,"\n\nLine %ld of %s is longer than %d characters.\n\n",
+              nline,filename,MESHLINELEN-1);
+      exit (EXIT_FAILURE);
+    }
+    if (strchr(line,',')!=NULL) COMMAS=1;
+    snprintf(namecopy,sizeof(namecopy),"%s",line);
+    ntok=mesh_split(line,tok,MESHMAXTOK);
+    if (ntok==0) continue;                    /* blank line */
+    if (ntok>MESHMAXTOK) {
+      fprintf(stderr,"\n\nLine %ld of %s has %ld fields, more than the %d this reader holds.\n\n",
+              nline,filename,ntok,MESHMAXTOK);
+      exit (EXIT_FAILURE);
+    }
+    ALLNUM=1;
+    for (l=0; l<ntok; l++) if (!mesh_token_is_number(tok[l])) ALLNUM=0;
+    if (!ALLNUM) {
+      if (npt>0) {
+        fprintf(stderr,"\n\nLine %ld of %s is not a row of numbers but %ld points have already\n"
+                       "been read. A second header partway down is what several exported surfaces\n"
+                       "concatenated into one file look like; export the interface zone alone.\n\n",
+                nline,filename,npt);
+        exit (EXIT_FAILURE);
+      }
+      nheader++;
+      nname=mesh_split(namecopy,nametok,MESHMAXTOK);
+      if (nname>MESHMAXTOK) nname=MESHMAXTOK;
+      for (l=0; l<nname; l++) {
+        for (dim=0; dim<nd && dim<3; dim++)
+          if (warp_ieq(nametok[l],coordname[dim]) || warp_ieq(nametok[l],shortname[dim])) ccol[dim]=l;
+        if (l==0 && warp_ieq(nametok[l],"nodenumber")) NODEEXPORT=1;
+      }
+      NAMESFOUND=1;
+      for (dim=0; dim<nd; dim++) if (ccol[dim]<0) NAMESFOUND=0;
+      continue;
+    }
+    /* a data line */
+    if (!LAYOUTSET) {
+      ncol=ntok;
+      if (NAMESFOUND) {
+        /* the header named them; keep those columns */
+      } else if (ntok==nd) {
+        for (dim=0; dim<nd; dim++) ccol[dim]=dim;
+      } else if (ntok==nd+1) {
+        for (dim=0; dim<nd; dim++) ccol[dim]=dim+1;
+      } else {
+        fprintf(stderr,"\n\nLine %ld of %s is the first row of data and has %ld columns, the\n"
+                       "CFDWARP interpolation file is %ldD, and no header names the coordinate\n"
+                       "columns, so which columns hold the coordinates cannot be told. Export it\n"
+                       "from FLUENT with its header, or strip it to %ld coordinates per line.\n\n",
+                nline,filename,ntok,nd,nd);
+        exit (EXIT_FAILURE);
+      }
+      for (dim=0; dim<nd; dim++) if (ccol[dim]<0 || ccol[dim]>=ncol) {
+        fprintf(stderr,"\n\nColumn %ld was asked for as the %s coordinate of %s but its rows hold\n"
+                       "only %ld columns.\n\n",ccol[dim]+1,shortname[dim],filename,ncol);
+        exit (EXIT_FAILURE);
+      }
+      idxcol = (ccol[0]>0 ? 0 : -1);
+      LAYOUTSET=1;
+    }
+    if (ntok!=ncol) {
+      fprintf(stderr,"\n\nLine %ld of %s has %ld columns and the first row of data had %ld.\n\n",
+              nline,filename,ntok,ncol);
+      exit (EXIT_FAILURE);
+    }
+    if (npt==cap) {
+      cap = (cap==0 ? 4096 : 2*cap);
+      x = (double *)realloc(x,(size_t)cap*(size_t)nd*sizeof(double));
+      if (!x) {
+        fprintf(stderr,"\n\nOut of memory reading %s at point %ld.\n\n",filename,npt);
+        exit (EXIT_FAILURE);
+      }
+    }
+    for (dim=0; dim<nd; dim++) x[npt*nd+dim]=strtod(tok[ccol[dim]],NULL);
+    if (idxcol>=0) {
+      idx=strtod(tok[idxcol],NULL);
+      if (npt>0 && idx<=previdx && !INDEXWARNED) {
+        fprintf(stdout,"\n  WARNING the index column of %s restarts at line %ld. That is what\n"
+                       "          several exported surfaces in one file look like; this tool\n"
+                       "          cannot tell them apart and interpolates to every point in the\n"
+                       "          file. Export the interface zone alone.\n",filename,nline);
+        INDEXWARNED=1;
+      }
+      previdx=idx;
+    }
+    npt++;
+  }
+  fclose(fp);
+  if (npt==0) {
+    fprintf(stderr,"\n\nNo point was read from %s: %ld line%s, %ld of them header or text.\n\n",
+            filename,nline,nline==1?"":"s",nheader);
+    exit (EXIT_FAILURE);
+  }
+  nignored = ncol - nd - (idxcol>=0 ? 1 : 0);
+  fprintf(stdout,"\n  %s: %ld column%s%s, %ld header line%s;",
+          filename,ncol,ncol==1?"":"s",COMMAS?", comma delimited":"",
+          nheader,nheader==1?"":"s");
+  if (nd==3) fprintf(stdout," coordinates from columns %ld,%ld,%ld",ccol[0]+1,ccol[1]+1,ccol[2]+1);
+  else       fprintf(stdout," coordinates from columns %ld,%ld",ccol[0]+1,ccol[1]+1);
+  if (NAMESFOUND) fprintf(stdout," (named in the header)");
+  if (idxcol>=0) fprintf(stdout,", column 1 an index");
+  if (nignored>0) fprintf(stdout,", %ld column%s ignored",nignored,nignored==1?"":"s");
+  fprintf(stdout,"\n");
+  if (NODEEXPORT)
+    fprintf(stdout,"  WARNING the header of %s says nodenumber, so these are FLUENT MESH NODES,\n"
+                   "          not face centres. The generated UDF gives each FLUENT face the row\n"
+                   "          NEAREST its centroid, so a node list offsets the profile by half a\n"
+                   "          cell and leaves the surplus rows unused. Re-export with Location\n"
+                   "          set to Cell-Centered -- in the TUI the last answer to\n"
+                   "            /file/export/ascii out.txt <zone> () no pressure () yes\n"
+                   "          is that setting, and it needs the case initialized first.\n",filename);
+  *numpoints=npt;
+  return x;
+}
+
+/* -fluentspecies, parsed once by parse_fluentspecies().  An entry is either a
+   FLUENT species name, in the order the FLUENT mixture material lists them (bulk
+   species last), or name=value for a CFDWARP species that FLUENT does not carry
+   at all, which is then sent to CFDWARP at that fixed mass fraction.  The FLUENT
+   index of a species is its position among the entries WITHOUT a value. */
+#define FLSPEC_MAX 64
+static long   FLS_N=0;
+static char   FLS_NAME[FLSPEC_MAX][128];
+static int    FLS_FIXED[FLSPEC_MAX];
+static double FLS_VAL[FLSPEC_MAX];
+
+static void parse_fluentspecies(void) {
+  const char *s=FLSPEC;
+  char item[128], *eq, *end;
+  long n;
+  FLS_N=0; FLSPEC_NFL=0;
   while (*s) {
-    n = 0;
+    n=0;
     while (*s==' ' || *s=='\t') s++;
-    while (*s && *s!=',' && n<(long)sizeof(item)-1) item[n++] = *s++;
+    while (*s && *s!=',' && n<(long)sizeof(item)-1) item[n++]=*s++;
     while (n>0 && (item[n-1]==' ' || item[n-1]=='\t')) n--;
-    item[n] = '\0';
+    item[n]='\0';
     while (*s && *s!=',') s++;
     if (*s==',') s++;
-    if (n>0) {
-      if (warp_ieq(item,p)) {
-        if (flname && flsize>0) {
-          long k = n;
-          if (k > flsize-1) k = flsize-1;
-          memcpy(flname,item,(size_t)k);
-          flname[k] = '\0';
-        }
-        return idx;
-      }
-      idx++;
+    if (n==0) continue;
+    if (FLS_N>=FLSPEC_MAX) {
+      fprintf(stderr,"\n\n-fluentspecies holds more than %d entries\n\n",FLSPEC_MAX);
+      exit (EXIT_FAILURE);
     }
+    FLS_FIXED[FLS_N]=0; FLS_VAL[FLS_N]=0.0;
+    eq=strchr(item,'=');
+    if (eq!=NULL) {
+      *eq='\0';
+      FLS_VAL[FLS_N]=strtod(eq+1,&end);
+      if (end==eq+1 || *end!='\0' || !(FLS_VAL[FLS_N]>0.0) || !(FLS_VAL[FLS_N]<1.0)) {
+        fprintf(stderr,"\n\n-fluentspecies: the fixed mass fraction of %s must be a number between\n"
+                       "0 and 1, both excluded, got \"%s\"\n\n",item,eq+1);
+        exit (EXIT_FAILURE);
+      }
+      FLS_FIXED[FLS_N]=1;
+    } else FLSPEC_NFL++;
+    snprintf(FLS_NAME[FLS_N],sizeof(FLS_NAME[FLS_N]),"%s",item);
+    FLS_N++;
   }
+}
+
+/* Entry of -fluentspecies naming a CFDWARP species, or -1 */
+static long fluent_species_entry(const char *warpname) {
+  const char *p=warpname;
+  long l;
+  if (strncmp(p,"w_",2)==0) p += 2;
+  for (l=0; l<FLS_N; l++) if (warp_ieq(FLS_NAME[l],p)) return l;
   return -1;
+}
+
+/* FLUENT index of a CFDWARP species, -1 if -fluentspecies does not list it as a
+   FLUENT species (absent, or given a fixed value) */
+static long fluent_species_index(const char *warpname, char *flname, long flsize) {
+  long l, e, idx=0;
+  if (flname && flsize>0) flname[0]='\0';
+  e=fluent_species_entry(warpname);
+  if (e<0 || FLS_FIXED[e]) return -1;
+  for (l=0; l<e; l++) if (!FLS_FIXED[l]) idx++;
+  if (flname && flsize>0) snprintf(flname,(size_t)flsize,"%s",FLS_NAME[e]);
+  return idx;
+}
+
+/* the default set: velocity (either spelling), P, T and the species */
+static int is_default_var(const char *s) {
+  return strcmp(s,"V[0]")==0 || strcmp(s,"V[1]")==0 || strcmp(s,"V[2]")==0
+      || strcmp(s,"V_X")==0  || strcmp(s,"V_Y")==0  || strcmp(s,"V_Z")==0
+      || strcmp(s,"P")==0    || strcmp(s,"T")==0    || strncmp(s,"w_",2)==0;
+}
+
+/* Fills XKIND and XUDS for names[0..nall-1], the fluid variables (nfluid of
+   them) followed by the EMField ones.  See XK_DEFAULT above. */
+static void classify_extra_vars(char **names, long nfluid, long nall) {
+  long i, n, u;
+  char item[128];
+  const char *s;
+  if (nall>XVAR_MAX) {
+    fprintf(stderr,"\n\nThe -ii file holds %ld variables, more than the %d this tool takes.\n\n",nall,XVAR_MAX);
+    exit (EXIT_FAILURE);
+  }
+  XN=nall; XNFLUID=nfluid; XNEXTRA=0; XNUDS=0;
+  for (i=0; i<nall; i++) {
+    XUDS[i]=-1;
+    if (i<nfluid && is_default_var(names[i])) XKIND[i]=XK_DEFAULT;
+    else if (i<nfluid && strcmp(names[i],"k")==0) XKIND[i]=XK_K;
+    else if (i<nfluid && strcmp(names[i],"psi")==0) XKIND[i]=XK_PSI;
+    else XKIND[i]=XK_UDS;
+    if (XKIND[i]!=XK_DEFAULT) XNEXTRA++;
+  }
+  if (!UDSGIVEN) {
+    /* every XK_UDS variable, in file order */
+    for (i=0; i<nall; i++) if (XKIND[i]==XK_UDS) XUDS[i]=XNUDS++;
+    return;
+  }
+  if (strcmp(UDSLIST,"none")==0) return;
+  s=UDSLIST; u=0;
+  while (*s) {
+    n=0;
+    while (*s && *s!=',' && n<(long)sizeof(item)-1) item[n++]=*s++;
+    item[n]='\0';
+    while (*s && *s!=',') s++;
+    if (*s==',') s++;
+    if (n==0) continue;
+    for (i=0; i<nall; i++) if (strcmp(names[i],item)==0) break;
+    if (i==nall) {
+      fprintf(stderr,"\n\n-uds names %s, which is not a variable of the -ii file.\n\n",item);
+      exit (EXIT_FAILURE);
+    }
+    if (XKIND[i]!=XK_UDS) {
+      fprintf(stderr,"\n\n-uds names %s, which %s.\n\n",item,
+              XKIND[i]==XK_DEFAULT ? "FLUENT solves itself"
+                                   : "goes to FLUENT's turbulence model, not to a UDS");
+      exit (EXIT_FAILURE);
+    }
+    if (XUDS[i]>=0) {
+      fprintf(stderr,"\n\n-uds names %s twice.\n\n",item);
+      exit (EXIT_FAILURE);
+    }
+    XUDS[i]=u++;
+  }
+  XNUDS=u;
 }
 
 /* Append one line to xchg/warp_exchange.log, the running record of the coupling */
@@ -229,6 +588,7 @@ static void xchg_begin(char *input, size_t insize) {
 }
 
 /* Step 3.  Everything below runs after warp_output.dat is on disk. */
+static void relax_staged(void);
 static void xchg_finish(void) {
   char tmp[460], stamp[460], want[460], payload[460], err[460], stop[460], seqf[460];
   char buf[8192];
@@ -280,10 +640,9 @@ static void xchg_finish(void) {
     if (waited>XTIMEOUT) {
       fprintf(stderr,"\nwarp2fluent -exchange: no %s after %.1f s. Either the FLUENT side is not\n"
                      "iterating, or its Execute At End hook list does not hold warp_exchange, or\n"
-                     "it is watching a different xchg/. Raise the wait with -timeout if the peer\n"
-                     "is merely slow.\n",want,waited);
-      if (TRANSIENT)
-        fprintf(stderr,"On a transient run there is a fourth cause, and it is the commonest:\n"
+                     "it is watching a different xchg/. If the peer is merely that slow, raise\n"
+                     "XTIMEOUT at the top of warp2fluent.c.\n",want,waited);
+      fprintf(stderr,"On a transient run there is a fourth cause, and it is the commonest:\n"
                        "warp_wait_and_load from UDF.c is not selected under Function Hooks ->\n"
                        "Adjust. The FLUENT console then says NOT answering exchange %ld, and\n"
                        "%s/w2f.%ld.installed is missing.\n",XSEQ,XDIR,XSEQ);
@@ -318,10 +677,12 @@ static void xchg_finish(void) {
     return;
   }
 
-  /* -transient: both interpolation-file headers carry time= and dt=; CFDWARP's came out of
-     the -ii file this call published and FLUENT's is CURRENT_TIME and
-     CURRENT_TIMESTEP at the end of the time step it answered from */
-  if (TRANSIENT) {
+  /* The clock check.  Both interpolation-file headers carry time= and dt=; CFDWARP's came
+     out of the -ii file this call published and FLUENT's is CURRENT_TIME and
+     CURRENT_TIMESTEP at the end of the time step it answered from.  A steady CFDWARP
+     writes dt=1E+99 and a steady FLUENT dt=1, so the headers say whether either side is
+     transient and the call needs no -transient of its own.  Steady on both sides: silent. */
+  {
     double ftime=0.0, fdt=0.0;
     char hdr[2048], *at;
     int gott=0, gotd=0;
@@ -333,7 +694,9 @@ static void xchg_finish(void) {
       }
       fclose(in);
     }
-    if (!XCLOCKOK)
+    if (!TRANSIENT && !(XCLOCKOK && XWARPDT<1.0e98) && !(gotd && fdt>0.0 && fdt<1.0))
+      ;
+    else if (!XCLOCKOK)
       fprintf(stdout,"CLOCK: exchange %ld: no time/dt was read from the CFDWARP side.\n",XSEQ);
     else if (!gott || !gotd)
       fprintf(stdout,"CLOCK: exchange %ld: no time/dt in the header of %s.\n",XSEQ,XSTAGED);
@@ -363,6 +726,8 @@ static void xchg_finish(void) {
                 ftime-XWARPTIME);
     }
   }
+
+  if (RELAX<1.0) relax_staged();
 
   snprintf(seqf,sizeof(seqf),"%s/seq",XDIR);
   fp=fopen(seqf,"w");
@@ -421,6 +786,301 @@ static void find_profile_names(char **varnames, long numvars, char **cnames) {
 }
 
 
+
+/* The full-state LINK of t=2022 posts 92-94.
+   FLUENT cell zone -linkzone is a one-cell overlap layer whose state is driven to
+   CFDWARP's by linearised penalty sources S = K rho (phi* - phi) on every
+   equation, so that the face between it and FLUENT's first solved cells is an
+   ordinary interior face whatever the direction of the flow through it.
+   Measured in link-43: needs the DENSITY-BASED solver (the pressure-based one
+   has no pressure equation to put the mass source on). */
+static long fluent_species_index(const char *warpname, char *flname, long flsize);
+
+/* FLUENT accessor, storage and equation of an XK_K/XK_PSI variable */
+static const char *xturb_acc(int kind) { return kind==XK_K ? "C_K" : (PSIEPS ? "C_D" : "C_O"); }
+static const char *xturb_sv(int kind)  { return kind==XK_K ? "SV_K" : (PSIEPS ? "SV_D" : "SV_O"); }
+static const char *xturb_src(int kind) { return kind==XK_K ? "link_k" : (PSIEPS ? "link_epsilon" : "link_omega"); }
+static const char *xturb_eqn(int kind) {
+  return kind==XK_K ? "Turbulent Kinetic Energy" : (PSIEPS ? "Turbulent Dissipation Rate" : "Specific Dissipation Rate");
+}
+
+/* The link-layer sources of the variables beyond the default set, the names
+   link_report prints them under, and warp_link_target(), through which
+   UDF_fluent2warp.c sends CFDWARP its own value back when FLUENT does not solve
+   one of them.  Written only when the -ii file holds such variables. */
+static void write_link_sources_extra(FILE *udf, char **varnames, char **cnames, long numvars) {
+  long i, j;
+  fprintf(udf,
+    "/* ===========================================================================\n"
+    "   TURBULENCE AND USER-DEFINED SCALARS (t=2022 post 161)\n"
+    "   One more penalty source for each CFDWARP variable beyond velocity, P, T and\n"
+    "   the species, hooked like the ones above under Cell Zone Conditions -> <link\n"
+    "   zone> -> Source Terms, on the equation named here:\n");
+  for (i = 0; i < numvars; i++) {
+    if (XKIND[i] == XK_K || XKIND[i] == XK_PSI)
+      fprintf(udf, "       %-8s %-14s %s\n", varnames[i], xturb_src(XKIND[i]), xturb_eqn(XKIND[i]));
+    else if (XKIND[i] == XK_UDS && XUDS[i] >= 0)
+      fprintf(udf, "       %-8s link_%-9s User Scalar %ld\n", varnames[i], cnames[i], XUDS[i]);
+    else if (XKIND[i] == XK_UDS)
+      fprintf(udf, "       %-8s (none)         not given a UDS by -uds\n", varnames[i]);
+  }
+  fprintf(udf,
+    "   k and %s need a turbulence model of that family in FLUENT; the scalars\n"
+    "   need Define -> User-Defined -> Scalars with at least %ld of them, defined in\n"
+    "   the link zone and in the zone next to it.  On the outer face of the link\n"
+    "   layer give the same variables their _profile (turbulence: Specification\n"
+    "   Method K and %s; scalars: Specified Value).\n"
+    "   A variable FLUENT does not solve has no equation to hook a source on; it is\n"
+    "   then not taken from FLUENT at all, and UDF_fluent2warp.c sends CFDWARP T for\n"
+    "   Tv and Te, and CFDWARP's own value across the link for the rest.  The\n"
+    "   penalty is K rho for the scalars too, whatever their own equation is.\n"
+    "   =========================================================================== */\n"
+    "#define WARP_NEXTRA %ld\n"
+    "const char *warp_xname[WARP_NEXTRA] = {",
+    PSIEPS ? "psi (epsilon)" : "psi (omega)", XNUDS, PSIEPS ? "Epsilon" : "Omega", XNEXTRA);
+  for (i = 0, j = 0; i < numvars; i++) {
+    if (XKIND[i] == XK_DEFAULT) continue;
+    fprintf(udf, "%s\"%s\"", j ? ", " : "", varnames[i]);
+    j++;
+  }
+  fprintf(udf, "};\n\n");
+  for (i = 0; i < numvars; i++) {
+    if (XKIND[i] == XK_K || XKIND[i] == XK_PSI)
+      fprintf(udf,
+        "DEFINE_SOURCE(%s, c, t, dS, eqn)\n"
+        "{\n"
+        "    int r = warp_cell_row(c, t);\n"
+        "    dS[eqn] = -WARP_LINK_K * C_R(c, t);\n"
+        "    if (r < 0) return 0.0;\n"
+        "    return WARP_LINK_K * C_R(c, t) * (warp_%s[r] - %s(c, t));\n"
+        "}\n\n", xturb_src(XKIND[i]), cnames[i], xturb_acc(XKIND[i]));
+    else if (XKIND[i] == XK_UDS && XUDS[i] >= 0)
+      fprintf(udf,
+        "/* %s -> User Scalar %ld */\n"
+        "DEFINE_SOURCE(link_%s, c, t, dS, eqn)\n"
+        "{\n"
+        "    int r = warp_cell_row(c, t);\n"
+        "    dS[eqn] = -WARP_LINK_K * C_R(c, t);\n"
+        "    if (r < 0) return 0.0;\n"
+        "    return WARP_LINK_K * C_R(c, t) * (warp_%s[r] - C_UDSI(c, t, %ld));\n"
+        "}\n\n", varnames[i], XUDS[i], cnames[i], cnames[i], XUDS[i]);
+  }
+  fprintf(udf,
+    "/* CFDWARP's value of variable v (its column in this file's list) at link\n"
+    "   cell c.  UDF_fluent2warp.c sends it back for a variable FLUENT does not\n"
+    "   solve, which keeps that variable at zero gradient across the link.  This\n"
+    "   is the one symbol the two generated files share, so with such variables\n"
+    "   both have to be COMPILED into one library.  1e301 when there is no row:\n"
+    "   the record is then refused as not finite rather than sent wrong. */\n"
+    "double warp_link_target(int v, cell_t c, Thread *t)\n"
+    "{\n"
+    "    int r = warp_cell_row(c, t);\n"
+    "    if (r < 0) return 1.0e301;\n"
+    "    switch (v) {\n");
+  for (i = 0; i < numvars; i++)
+    if (XKIND[i] != XK_DEFAULT)
+      fprintf(udf, "        case %ld: return warp_%s[r];\n", i, cnames[i]);
+  fprintf(udf,
+    "    }\n"
+    "    return 1.0e301;\n"
+    "}\n\n");
+}
+
+/* the per-cell lines link_report gets for those variables */
+static void write_link_report_extra(FILE *udf, char **cnames, long numvars) {
+  long i, j;
+  for (i = 0, j = 0; i < numvars; i++) {
+    if (XKIND[i] == XK_DEFAULT) continue;
+    if (XKIND[i] == XK_K || XKIND[i] == XK_PSI)
+      fprintf(udf,
+        "        if (NNULLP(THREAD_STORAGE(t, %s))) { hx[%ld] = 1; ex[%ld] = MAX(ex[%ld], fabs(%s(c, t) - warp_%s[r])); }\n",
+        xturb_sv(XKIND[i]), j, j, j, xturb_acc(XKIND[i]), cnames[i]);
+    else if (XUDS[i] >= 0)
+      fprintf(udf,
+        "        if (N_UDS > %ld && NNULLP(THREAD_STORAGE(t, SV_UDS_I(%ld)))) { hx[%ld] = 1; ex[%ld] = MAX(ex[%ld], fabs(C_UDSI(c, t, %ld) - warp_%s[r])); }\n",
+        XUDS[i], XUDS[i], j, j, j, XUDS[i], cnames[i]);
+    j++;
+  }
+}
+
+static void write_link_sources(FILE *udf, char **varnames, char **cnames, long numvars, long numdim) {
+  long i, iu=-1, iv=-1, iw=-1, ip=-1, it=-1, fidx;
+  char flname[64];
+  for (i = 0; i < numvars; i++) {
+    if (strcmp(varnames[i], "V[0]") == 0 || strcmp(varnames[i], "V_X") == 0) iu = i;
+    else if (strcmp(varnames[i], "V[1]") == 0 || strcmp(varnames[i], "V_Y") == 0) iv = i;
+    else if (strcmp(varnames[i], "V[2]") == 0 || strcmp(varnames[i], "V_Z") == 0) iw = i;
+    else if (strcmp(varnames[i], "P") == 0) ip = i;
+    else if (strcmp(varnames[i], "T") == 0) it = i;
+  }
+  if (iu < 0 || iv < 0 || ip < 0 || it < 0 || (numdim == 3 && iw < 0)) {
+    fprintf(stderr, "\n\nThe link needs V[0], V[1]%s, P and T among the interpolated variables.\n\n",
+            numdim == 3 ? ", V[2]" : "");
+    exit(EXIT_FAILURE);
+  }
+  fprintf(udf,
+    "/* ===========================================================================\n"
+    "   LINK LAYER (warp2fluent -linkzone %d)\n"
+    "   Cell zone WARP_LINK_ZONE is one cell layer whose centres sit on the CFDWARP\n"
+    "   node plane written into %s.  Its state is driven to CFDWARP's by the\n"
+    "   linearised penalty sources below, one per equation, hooked under\n"
+    "   Cell Zone Conditions -> <link zone> -> Source Terms:\n"
+    "       Mass            link_mass\n"
+    "       X/Y%s Momentum   link_xmom, link_ymom%s\n"
+    "       Energy          link_energy\n"
+    "       each species    link_<species>   (none for a single-species case)\n"
+    "   S = K rho (phi* - phi), dS/dphi = -K rho, so the error in the layer falls as\n"
+    "   1/K.  The mass source drives rho to rho(P*,T*) at the cell's own\n"
+    "   composition.  Use the DENSITY-BASED solver: under the pressure-based one\n"
+    "   nothing holds the pressure of the layer (link-43, Table 66).\n"
+    "   Operating pressure must be 0: P* is absolute and C_P is gauge.\n"
+    "   Select link_report under Execute At End to print how well the layer is\n"
+    "   held every WARP_LINK_EVERY iterations.\n"
+    "   =========================================================================== */\n"
+    "/* The penalty rate.  The error in the layer falls as 1/K: at 1e10 1/s it was\n"
+    "   7e-5 m/s and 0.017 Pa in link-43, and every coupled link run used 1e10. */\n"
+    "#define WARP_LINK_K      1.0E+10   /* 1/s */\n"
+    "#define WARP_LINK_ZONE   %d\n"
+    "#define WARP_LINK_EVERY  100\n"
+    "#define WARP_LINK_POP    0.0\n\n",
+    LINKZONE, "WARP_FILE", numdim == 3 ? "/Z" : "", numdim == 3 ? ", link_zmom" : "",
+    LINKZONE);
+  fprintf(udf,
+    "/* cell -> row of the data file, cached per thread; rebuilt after every load */\n"
+    "Thread *warp_cthread = NULL;\n"
+    "int     warp_cgen    = -1;\n"
+    "int     warp_loadgen = 0;\n"
+    "int     warp_cmap[WARP_MAXFACE];\n\n"
+    "int warp_cell_row(cell_t c, Thread *t)\n"
+    "{\n"
+    "    real xc[ND_ND];\n"
+    "    cell_t cc;\n"
+    "    if (!warp_loaded) { warp_load(); warp_loadgen = warp_loadgen + 1; }\n"
+    "    if (!warp_loaded) return -1;\n"
+    "    if (t != warp_cthread || warp_cgen != warp_loadgen) {\n"
+    "        warp_cthread = t;\n"
+    "        warp_cgen = warp_loadgen;\n"
+    "        begin_c_loop_all(cc, t)\n"
+    "        {\n"
+    "            if (cc < WARP_MAXFACE) {\n"
+    "                C_CENTROID(xc, cc, t);\n"
+    "                warp_cmap[cc] = %s;\n"
+    "            }\n"
+    "        }\n"
+    "        end_c_loop_all(cc, t)\n"
+    "    }\n"
+    "    if (c < WARP_MAXFACE) return warp_cmap[c];\n"
+    "    C_CENTROID(xc, c, t);\n"
+    "    return %s;\n"
+    "}\n\n",
+    numdim == 3 ? "warp_nearest(xc[0], xc[1], xc[2])" : "warp_nearest(xc[0], xc[1])",
+    numdim == 3 ? "warp_nearest(xc[0], xc[1], xc[2])" : "warp_nearest(xc[0], xc[1])");
+  /* momentum */
+  {
+    const char *mn[3] = {"link_xmom", "link_ymom", "link_zmom"};
+    const char *acc[3] = {"C_U", "C_V", "C_W"};
+    long ix[3]; ix[0] = iu; ix[1] = iv; ix[2] = iw;
+    for (i = 0; i < numdim; i++)
+      fprintf(udf,
+        "DEFINE_SOURCE(%s, c, t, dS, eqn)\n"
+        "{\n"
+        "    int r = warp_cell_row(c, t);\n"
+        "    dS[eqn] = -WARP_LINK_K * C_R(c, t);\n"
+        "    if (r < 0) return 0.0;\n"
+        "    return WARP_LINK_K * C_R(c, t) * (warp_%s[r] - %s(c, t));\n"
+        "}\n\n", mn[i], cnames[ix[i]], acc[i]);
+  }
+  fprintf(udf,
+    "DEFINE_SOURCE(link_energy, c, t, dS, eqn)\n"
+    "{\n"
+    "    int r = warp_cell_row(c, t);\n"
+    "    dS[eqn] = -WARP_LINK_K * C_R(c, t) * C_CP(c, t);\n"
+    "    if (r < 0) return 0.0;\n"
+    "    return WARP_LINK_K * C_R(c, t) * C_CP(c, t) * (warp_%s[r] - C_T(c, t));\n"
+    "}\n\n"
+    "/* mass: drive rho to rho(P*, T*) at the cell's own composition */\n"
+    "DEFINE_SOURCE(link_mass, c, t, dS, eqn)\n"
+    "{\n"
+    "    int r = warp_cell_row(c, t);\n"
+    "    real P = C_P(c, t) + WARP_LINK_POP;\n"
+    "    dS[eqn] = -WARP_LINK_K * C_R(c, t) / P;\n"
+    "    if (r < 0) return 0.0;\n"
+    "    return WARP_LINK_K * (C_R(c, t) * (warp_%s[r] / P) * (C_T(c, t) / warp_%s[r]) - C_R(c, t));\n"
+    "}\n\n", cnames[it], cnames[ip], cnames[it]);
+  /* species: every CFDWARP species that -fluentspecies maps to a non-bulk FLUENT one */
+  for (i = 0; i < numvars; i++) {
+    if (strncmp(varnames[i], "w_", 2) != 0) continue;
+    fidx = fluent_species_index(varnames[i], flname, (long)sizeof(flname));
+    if (fidx < 0) continue;
+    if (FLSPEC_NFL < 2 || fidx == FLSPEC_NFL - 1) continue;   /* no species model, or bulk */
+    fprintf(udf,
+      "DEFINE_SOURCE(link_%s, c, t, dS, eqn)\n"
+      "{\n"
+      "    int r = warp_cell_row(c, t);\n"
+      "    dS[eqn] = -WARP_LINK_K * C_R(c, t);\n"
+      "    if (r < 0) return 0.0;\n"
+      "    return WARP_LINK_K * C_R(c, t) * (warp_%s[r] - C_YI(c, t, %ld));\n"
+      "}\n\n", cnames[i], cnames[i], fidx);
+  }
+  /* turbulence and user-defined scalars, t=2022 post 161 */
+  if (XNEXTRA > 0) write_link_sources_extra(udf, varnames, cnames, numvars);
+  /* report */
+  fprintf(udf,
+    "/* how well the layer is held, and how much of it is reversed */\n"
+    "DEFINE_EXECUTE_AT_END(link_report)\n"
+    "{\n"
+    "#if !RP_HOST\n"
+    "    Domain *d = Get_Domain(1);\n"
+    "    Thread *t = Lookup_Thread(d, WARP_LINK_ZONE);\n"
+    "    cell_t c;\n"
+    "    int r, n = 0, nrev = 0, nrevt = 0;\n"
+    "    real eu = 0.0, ev = 0.0, eP = 0.0, eT = 0.0;\n");
+  if (XNEXTRA > 0)
+    fprintf(udf,
+      "    real ex[WARP_NEXTRA];   /* largest |phi - phi*| of each extra variable */\n"
+      "    int  hx[WARP_NEXTRA];   /* 1 if FLUENT solves it in this zone          */\n"
+      "    int  m;\n"
+      "    for (m = 0; m < WARP_NEXTRA; m++) { ex[m] = 0.0; hx[m] = 0; }\n");
+  fprintf(udf,
+    "    if (N_ITER %% WARP_LINK_EVERY != 0) return;\n"
+    "    if (!Data_Valid_P() || t == NULL) return;\n"
+    "    begin_c_loop_int(c, t)\n"
+    "    {\n"
+    "        r = warp_cell_row(c, t);\n"
+    "        if (r < 0) continue;\n"
+    "        eu = MAX(eu, fabs(C_U(c, t) - warp_%s[r]));\n"
+    "        ev = MAX(ev, fabs(C_V(c, t) - warp_%s[r]));\n"
+    "        eP = MAX(eP, fabs(C_P(c, t) + WARP_LINK_POP - warp_%s[r]));\n"
+    "        eT = MAX(eT, fabs(C_T(c, t) - warp_%s[r]));\n"
+    "        if (warp_%s[r] < 0.0) nrevt++;\n"
+    "        if (C_U(c, t) < 0.0) nrev++;\n",
+    cnames[iu], cnames[iv], cnames[ip], cnames[it], cnames[iu]);
+  if (XNEXTRA > 0) write_link_report_extra(udf, cnames, numvars);
+  fprintf(udf,
+    "        n++;\n"
+    "    }\n"
+    "    end_c_loop_int(c, t)\n"
+    "    eu = PRF_GRHIGH1(eu); ev = PRF_GRHIGH1(ev); eP = PRF_GRHIGH1(eP); eT = PRF_GRHIGH1(eT);\n"
+    "    n = PRF_GISUM1(n); nrev = PRF_GISUM1(nrev); nrevt = PRF_GISUM1(nrevt);\n");
+  if (XNEXTRA > 0)
+    fprintf(udf,
+      "    for (m = 0; m < WARP_NEXTRA; m++) { ex[m] = PRF_GRHIGH1(ex[m]); hx[m] = PRF_GIHIGH1(hx[m]); }\n");
+  fprintf(udf,
+    "    if (I_AM_NODE_ZERO_P)\n"
+    "        Message(\"link: it %%d  %%d cells  max|du| %%.3e  |dv| %%.3e  |dP| %%.3e  |dT| %%.3e  reversed %%d (target %%d)\\n\",\n"
+    "                N_ITER, n, eu, ev, eP, eT, nrev, nrevt);\n");
+  if (XNEXTRA > 0)
+    fprintf(udf,
+      "    if (I_AM_NODE_ZERO_P)\n"
+      "        for (m = 0; m < WARP_NEXTRA; m++) {\n"
+      "            if (hx[m]) Message(\"link:   max|d%%s| %%.3e\\n\", warp_xname[m], ex[m]);\n"
+      "            else Message(\"link:   %%s not solved by FLUENT in the link zone\\n\", warp_xname[m]);\n"
+      "        }\n");
+  fprintf(udf,
+    "#endif\n"
+    "}\n\n");
+}
+
 /*
 This function writes the UDF that is loaded through Define -> User-Defined ->
 Functions->Compiled in the FLUENT GUI.
@@ -459,13 +1119,16 @@ void write_udf_file(const char *udf_filename, char **varnames, char **cnames, lo
     "     1. put this file and %s in the directory FLUENT was\n"
     "        started from (File -> Read -> Case shows it; /file/show-configuration\n"
     "        in the text console prints the working directory).\n"
-    "     2. Define -> User-Defined -> Functions -> Compiled..., pick this file,\n"
-    "        leave CPP Command Name at cpp, leave Display Assembly Listing off,\n"
-    "        press Compile. No editing of this file is needed.\n"
-    "     3. Define -> User-Defined -> Execute on Demand -> warp_load_data, to read\n"
-    "        the data file and confirm in the console how many points came in.\n"
-    "     4. in the boundary condition panel of the inflow zone, pick the matching\n"
-    "        entry from each drop-down list (they all end in _profile).\n"
+    "     2. Define -> User-Defined -> Functions -> Compiled..., pick this file\n"
+    "        and UDF_fluent2warp.c, press Build, then Load. No editing is needed.\n"
+    "     3. Cell Zone Conditions -> the link zone -> Source Terms: one link_\n"
+    "        source per equation, see the LINK LAYER block at the end.\n"
+    "     4. the outer face of the link layer (a velocity inlet): pick the\n"
+    "        matching entry from each drop-down list (they all end in _profile).\n"
+    "        Its face values feed the gradient of the link cells, so it matters.\n"
+    "     5. Function Hooks -> Execute At End: warp_reload_at_end, warp_exchange\n"
+    "        (UDF_fluent2warp.c) and link_report; in a transient run also\n"
+    "        warp_wait_and_load under Adjust.\n"
     "\n"
     "   Re-running warp2fluent for a new time step only needs step 3 again: the UDF\n"
     "   does not have to be recompiled as long as the variable list is unchanged.\n"
@@ -797,7 +1460,7 @@ void write_udf_file(const char *udf_filename, char **varnames, char **cnames, lo
   fprintf(udf,
     "/* ---- automatic reload during a coupled run -------------------------------\n"
     "   Does by itself what pressing warp_load_data does by hand: it watches the\n"
-    "   xchg/w2f.<n>.ready stamps that the CFDWARP-side exchange.sh publishes and\n"
+    "   xchg/w2f.<n>.ready stamps that warp2fluent -exchange publishes and\n"
     "   re-reads WARP_FILE the moment exchange n is on disk.  Without it FLUENT\n"
     "   would serve the profile of exchange 0 for the whole run.\n"
     "\n"
@@ -810,15 +1473,16 @@ void write_udf_file(const char *udf_filename, char **varnames, char **cnames, lo
     "   SELECT BOTH Execute-At-End functions under Define -> User-Defined ->\n"
     "   Function Hooks -> Execute At End: warp_reload_at_end from this file and\n"
     "   warp_exchange from UDF_fluent2warp.c.  That list accepts several entries.\n"
-    "   Set WARP_COUPLED to 0 for a standalone FLUENT run with no CFDWARP on the\n"
-    "   other end; the profiles then only change when you press warp_load_data.\n"
+    "   WARP_COUPLED 0 (set it by hand, here and in UDF_fluent2warp.c) is a FLUENT\n"
+    "   run with no CFDWARP on the other end; the profiles then only change when you\n"
+    "   press warp_load_data.\n"
     "   The function below is compiled either way -- see the note on it.\n"
     "\n"
     "   IN A TRANSIENT RUN warp_reload_at_end is NOT the hook that installs the\n"
     "   profile -- warp_wait_and_load below is, and it has to be selected under\n"
     "   Function Hooks -> Adjust.  See the block above it for why. */\n"
-    "#define WARP_COUPLED   1\n"
-    "#define WARP_XCHG      \"xchg\"   /* same directory as exchange.sh uses */\n"
+    "#define WARP_COUPLED   %d   /* 0: FLUENT alone, see above */\n"
+    "#define WARP_XCHG      \"xchg\"   /* same directory warp2fluent -exchange uses */\n"
     "\n"
     "/* ---- steady or transient -------------------------------------------------\n"
     "   FLUENT calls Execute At End once per ITERATION when the solver is steady\n"
@@ -835,7 +1499,9 @@ void write_udf_file(const char *udf_filename, char **varnames, char **cnames, lo
     "#define WARP_POLL_US   20000     /* how often that wait looks, microseconds  */\n"
     "#define WARP_WAIT_MAX  600.0     /* s to wait for CFDWARP before giving up   */\n"
     "\n"
+    "#if WARP_COUPLED\n"
     "static int warp_xchg_n = 0;   /* exchange number this file is waiting for */\n"
+    "#endif\n"
     "\n"
     "#if WARP_TRANSIENT\n"
     "#include <time.h>\n"
@@ -960,7 +1626,7 @@ void write_udf_file(const char *udf_filename, char **varnames, char **cnames, lo
     "#endif\n"
     "}\n"
     "\n",
-    TRANSIENT, TRANSIENT ? XINTERVAL : 1);
+    1, TRANSIENT, TRANSIENT ? XINTERVAL : 1);
   fprintf(udf,
     "/* WHY THE #if IS INSIDE THIS FUNCTION AND NOT AROUND IT.  Build generates\n"
     "   libudf/src/udf_names.c by scanning these sources, as text and with no\n"
@@ -1039,12 +1705,14 @@ void write_udf_file(const char *udf_filename, char **varnames, char **cnames, lo
       varnames[i], cnames[i], cnames[i]);
   }
 
+  write_link_sources(udf, varnames, cnames, numvars, numdim);
   fclose(udf);
 }
 
 
-/* -tent: drop the 0.0003 weight floor, see find_interpolation_weight() */
-static int TENTWEIGHT=0;
+/* The weight is a pure tent, 1 - s, reaching zero one support length away (this
+   was -tent, used by every link run).  The old 3e-4 floor that let a far point
+   still contribute is gone. */
 
 
 void find_interpolation_weight(double *x_mesh, double *x_file, double *dx1_file, double *dx2_file, double *dx3_file,
@@ -1075,11 +1743,7 @@ void find_interpolation_weight(double *x_mesh, double *x_file, double *dx1_file,
     *thisweight=0.0;
     for (dim=0; dim<nd; dim++) *thisweight+=fabs(pow(fabs(mat3.cont[EXM_aim(mat3.glm,dim,0)]),3.0));
     *thisweight=fabs(pow(*thisweight,1.0/3.0));
-    if (TENTWEIGHT) {
-      *thisweight=max(0.0,1.0-(*thisweight));
-    } else {
-      *thisweight=max(1e-16,max(0.0003-(*thisweight)*0.00001,1.0-(*thisweight)));
-    }
+    *thisweight=max(0.0,1.0-(*thisweight));
     EXM_free_matrix(&mat1);
     EXM_free_matrix(&mat1inv);
     EXM_free_matrix(&mat2);
@@ -1087,6 +1751,179 @@ void find_interpolation_weight(double *x_mesh, double *x_file, double *dx1_file,
   }
 }
 
+
+
+static void write_exact_read_head(FILE *udf, char **varnames, long numvars, long numdim, long numspec) {
+  long cnt, l, dim, e, fidx;
+  double bmin[3], bmax[3], sp, d2, d2min, spmax;
+  char flname[64];
+  fprintf(udf, "/* the %ld CFDWARP read nodes of -ri %s, x[WARP_ND] each */\n", RN_N, RIFILE);
+  fprintf(udf, "#define WARP_NREAD %ld\n", RN_N);
+  fprintf(udf, "static const double warp_rnode[%ld] = {\n", RN_N*numdim);
+  for (l = 0; l < RN_N; l++) {
+    fprintf(udf, " ");
+    for (dim = 0; dim < numdim; dim++)
+      fprintf(udf, " %.15e%s", RN_X[l*numdim+dim], (l == RN_N-1 && dim == numdim-1) ? "" : ",");
+    fprintf(udf, "\n");
+  }
+  fprintf(udf, "};\n");
+  /* bounding box of the read nodes, and a search pad of 3 node spacings */
+  spmax = 0.0;
+  for (dim = 0; dim < numdim; dim++) { bmin[dim] = 1e300; bmax[dim] = -1e300; }
+  for (l = 0; l < RN_N; l++) {
+    for (dim = 0; dim < numdim; dim++) {
+      if (RN_X[l*numdim+dim] < bmin[dim]) bmin[dim] = RN_X[l*numdim+dim];
+      if (RN_X[l*numdim+dim] > bmax[dim]) bmax[dim] = RN_X[l*numdim+dim];
+    }
+    d2min = 1e300;
+    for (e = 0; e < RN_N; e++) {
+      if (e == l) continue;
+      d2 = 0.0;
+      for (dim = 0; dim < numdim; dim++) d2 += sqr(RN_X[l*numdim+dim]-RN_X[e*numdim+dim]);
+      if (d2 < d2min) d2min = d2;
+    }
+    if (d2min < 1e300 && sqrt(d2min) > spmax) spmax = sqrt(d2min);
+  }
+  sp = (spmax > 0.0) ? 3.0*spmax : 1.0;
+  fprintf(udf, "#define WARP_RPAD  %.8E   /* m: cells farther than this from a read node are not looked at */\n", sp);
+  fprintf(udf, "static const double warp_rbox[%ld] = {", 2*numdim);
+  for (dim = 0; dim < numdim; dim++) fprintf(udf, " %.15e,", bmin[dim]);
+  for (dim = 0; dim < numdim; dim++) fprintf(udf, " %.15e%s", bmax[dim], dim == numdim-1 ? "" : ",");
+  fprintf(udf, " };   /* min then max */\n\n");
+
+  /* the cell values the gradient is fitted to: the same accessors as warp_fill_record */
+  fprintf(udf,
+    "/* The record variables of cell c that have a FLUENT field behind them, as\n"
+    "   warp_fill_record takes them; warp_gmask marks those the gradient applies to. */\n"
+    "static void warp_cell_vals(double *v, cell_t c, Thread *t)\n"
+    "{\n");
+  {
+    int *mask = (int *)calloc(numvars > 0 ? numvars : 1, sizeof(int));
+    for (cnt = 0; cnt < numvars; cnt++) {
+      if (strcmp(varnames[cnt], "V[0]") == 0)      { fprintf(udf, "  v[%2ld] = C_U(c, t);\n", cnt); mask[cnt] = 1; }
+      else if (strcmp(varnames[cnt], "V[1]") == 0) { fprintf(udf, "  v[%2ld] = C_V(c, t);\n", cnt); mask[cnt] = 1; }
+      else if (strcmp(varnames[cnt], "V[2]") == 0) { fprintf(udf, "  v[%2ld] = C_W(c, t);\n", cnt); mask[cnt] = 1; }
+      else if (strcmp(varnames[cnt], "P") == 0)    { fprintf(udf, "  v[%2ld] = C_P(c, t) + warp_Pop;\n", cnt); mask[cnt] = 1; }
+      else if (strcmp(varnames[cnt], "T") == 0)    { fprintf(udf, "  v[%2ld] = C_T(c, t);\n", cnt); mask[cnt] = 1; }
+      else if (strncmp(varnames[cnt], "w_", 2) == 0 && numspec > 1 && FLSPEC_NFL > 1) {
+        e = fluent_species_entry(varnames[cnt]);
+        fidx = fluent_species_index(varnames[cnt], flname, (long)sizeof(flname));
+        if (e >= 0 && FLS_FIXED[e]) fprintf(udf, "  v[%2ld] = 0.0;   /* %s fixed */\n", cnt, varnames[cnt]);
+        else { fprintf(udf, "  v[%2ld] = C_YI(c, t, %ld);   /* %s */\n", cnt, fidx, varnames[cnt]); mask[cnt] = 1; }
+      }
+      else fprintf(udf, "  v[%2ld] = 0.0;   /* %s: sent at the cell value */\n", cnt, varnames[cnt]);
+    }
+    fprintf(udf, "}\nstatic const int warp_gmask[WARP_NUMVARS] = {");
+    for (cnt = 0; cnt < numvars; cnt++) fprintf(udf, " %d%s", mask[cnt], cnt == numvars-1 ? "" : ",");
+    fprintf(udf, " };\n\n");
+    free(mask);
+  }
+  fputs(
+    "/* ---- exact read: warp2fluent -ri (t=2022 post 180, exact-77) --------------\n"
+    "   Every record goes out AT one of CFDWARP's read nodes (warp_rnode), not at a\n"
+    "   cell centroid.  Its value is that of the FLUENT fluid cell holding the node,\n"
+    "   plus that cell's gradient times the offset from its centroid to the node.\n"
+    "   The gradient is a least-squares fit (weights 1/d^2) over the cell's face\n"
+    "   neighbours and theirs, fluid cells only and link cells left out, so it is\n"
+    "   FLUENT's solution alone and it is exact for a linear field.  CFDWARP then\n"
+    "   finds one record on each read node (weight 1, its neighbours 3e-4) and\n"
+    "   copies it, instead of averaging cell centres a fraction of a cell away.\n"
+    "   Variables other than velocity, P, T and the species (k, psi, UDS, EMField)\n"
+    "   are sent at the cell value, without the gradient. */\n"
+    "#define WARP_SMAX 64\n"
+    "static const double *warp_xr = NULL;   /* the read node, set around warp_fill_record */\n"
+    "static int warp_nsing = 0;             /* fits with too few neighbours: cell value   */\n"
+    "\n"
+    "static void warp_reconstruct(double *r, cell_t c, Thread *t, const double *xr)\n"
+    "{\n"
+    "  cell_t sc[WARP_SMAX], cn;\n"
+    "  Thread *st[WARP_SMAX], *tn, *tf;\n"
+    "  face_t f;\n"
+    "  int ns, first, last, ring, a, b, n, k, dim, dup, ok;\n"
+    "  real xa[ND_ND], x0[ND_ND];\n"
+    "  double v0[WARP_NUMVARS], va[WARP_NUMVARS], dx[3], w, d2, det, tr, g[3];\n"
+    "  double M[3][3], Mi[3][3], B[WARP_NUMVARS][3];\n"
+    "\n"
+    "  sc[0] = c; st[0] = t; ns = 1; first = 0; last = 1;\n"
+    "  for (ring = 0; ring < 2; ring++) {\n"
+    "    for (a = first; a < last; a++) {\n"
+    "#if PARALLEL\n"
+    "      /* an exterior cell is a copy; the cells beyond it are not on this rank */\n"
+    "      if (a > 0 && C_PART(sc[a], st[a]) != myid) continue;\n"
+    "#endif\n"
+    "      c_face_loop(sc[a], st[a], n) {\n"
+    "        f  = C_FACE(sc[a], st[a], n);\n"
+    "        tf = C_FACE_THREAD(sc[a], st[a], n);\n"
+    "        if (BOUNDARY_FACE_THREAD_P(tf) || THREAD_T1(tf) == NULL) continue;\n"
+    "        if (F_C0(f, tf) == sc[a] && THREAD_T0(tf) == st[a]) { cn = F_C1(f, tf); tn = THREAD_T1(tf); }\n"
+    "        else { cn = F_C0(f, tf); tn = THREAD_T0(tf); }\n"
+    "        if (tn == NULL || !FLUID_THREAD_P(tn) || THREAD_ID(tn) == WARP_LINK_ZONE) continue;\n"
+    "        dup = 0;\n"
+    "        for (b = 0; b < ns; b++) if (sc[b] == cn && st[b] == tn) { dup = 1; break; }\n"
+    "        if (!dup && ns < WARP_SMAX) { sc[ns] = cn; st[ns] = tn; ns++; }\n"
+    "      }\n"
+    "    }\n"
+    "    first = last; last = ns;\n"
+    "  }\n"
+    "\n"
+    "  C_CENTROID(x0, c, t);\n"
+    "  warp_cell_vals(v0, c, t);\n"
+    "  for (a = 0; a < 3; a++) { g[a] = 0.0; for (b = 0; b < 3; b++) { M[a][b] = 0.0; Mi[a][b] = 0.0; } }\n"
+    "  for (k = 0; k < WARP_NUMVARS; k++) for (a = 0; a < 3; a++) B[k][a] = 0.0;\n"
+    "  for (a = 1; a < ns; a++) {\n"
+    "    C_CENTROID(xa, sc[a], st[a]);\n"
+    "    warp_cell_vals(va, sc[a], st[a]);\n"
+    "    d2 = 0.0;\n"
+    "    for (dim = 0; dim < 3; dim++) dx[dim] = 0.0;\n"
+    "    for (dim = 0; dim < WARP_ND; dim++) { dx[dim] = (double)xa[dim] - (double)x0[dim]; d2 += dx[dim]*dx[dim]; }\n"
+    "    if (!(d2 > 0.0)) continue;\n"
+    "    w = 1.0/d2;\n"
+    "    for (dim = 0; dim < WARP_ND; dim++) for (b = 0; b < WARP_ND; b++) M[dim][b] += w*dx[dim]*dx[b];\n"
+    "    for (k = 0; k < WARP_NUMVARS; k++)\n"
+    "      if (warp_gmask[k]) for (dim = 0; dim < WARP_ND; dim++) B[k][dim] += w*dx[dim]*(va[k] - v0[k]);\n"
+    "  }\n"
+    "  ok = 0;\n"
+    "#if WARP_ND == 2\n"
+    "  det = M[0][0]*M[1][1] - M[0][1]*M[1][0];\n"
+    "  tr  = M[0][0] + M[1][1];\n"
+    "  if (ns >= 3 && fabs(det) > 1.0e-6*tr*tr) {\n"
+    "    Mi[0][0] =  M[1][1]/det; Mi[0][1] = -M[0][1]/det;\n"
+    "    Mi[1][0] = -M[1][0]/det; Mi[1][1] =  M[0][0]/det;\n"
+    "    ok = 1;\n"
+    "  }\n"
+    "#else\n"
+    "  det = M[0][0]*(M[1][1]*M[2][2]-M[1][2]*M[2][1]) - M[0][1]*(M[1][0]*M[2][2]-M[1][2]*M[2][0])\n"
+    "      + M[0][2]*(M[1][0]*M[2][1]-M[1][1]*M[2][0]);\n"
+    "  tr  = M[0][0] + M[1][1] + M[2][2];\n"
+    "  if (ns >= 4 && fabs(det) > 1.0e-6*tr*tr*tr) {\n"
+    "    Mi[0][0] = (M[1][1]*M[2][2]-M[1][2]*M[2][1])/det;\n"
+    "    Mi[0][1] = (M[0][2]*M[2][1]-M[0][1]*M[2][2])/det;\n"
+    "    Mi[0][2] = (M[0][1]*M[1][2]-M[0][2]*M[1][1])/det;\n"
+    "    Mi[1][0] = (M[1][2]*M[2][0]-M[1][0]*M[2][2])/det;\n"
+    "    Mi[1][1] = (M[0][0]*M[2][2]-M[0][2]*M[2][0])/det;\n"
+    "    Mi[1][2] = (M[0][2]*M[1][0]-M[0][0]*M[1][2])/det;\n"
+    "    Mi[2][0] = (M[1][0]*M[2][1]-M[1][1]*M[2][0])/det;\n"
+    "    Mi[2][1] = (M[0][1]*M[2][0]-M[0][0]*M[2][1])/det;\n"
+    "    Mi[2][2] = (M[0][0]*M[1][1]-M[0][1]*M[1][0])/det;\n"
+    "    ok = 1;\n"
+    "  }\n"
+    "#endif\n"
+    "  if (!ok) warp_nsing = warp_nsing + 1;\n"
+    "  else {\n"
+    "    for (k = 0; k < WARP_NUMVARS; k++) {\n"
+    "      if (!warp_gmask[k]) continue;\n"
+    "      for (a = 0; a < WARP_ND; a++) {\n"
+    "        g[a] = 0.0;\n"
+    "        for (b = 0; b < WARP_ND; b++) g[a] += Mi[a][b]*B[k][b];\n"
+    "      }\n"
+    "      for (a = 0; a < WARP_ND; a++) r[k] += g[a]*(xr[a] - (double)x0[a]);\n"
+    "    }\n"
+    "  }\n"
+    "  for (dim = 0; dim < WARP_ND; dim++) r[WARP_NUMVARS + dim] = xr[dim];\n"
+    "}\n"
+    "\n"
+    "\n", udf);
+}
 
 /* Write the FLUENT-side UDF that produces a CFDWARP interpolation file */
 /* Mean distance from a point of the set to its nearest other point */
@@ -1109,6 +1946,39 @@ static double mesh_mean_spacing(const double *x, long n, long nd) {
 }
 
 
+/* One line of warp_fill_record() for variable idx (its column in UDF.c's list,
+   fluid then EMField) of kind XK_K, XK_PSI or XK_UDS: FLUENT's value when
+   FLUENT solves it in that zone, the fallback otherwise.  slot is the record
+   element, e.g. "r[ 5]". */
+static void write_extra_fill(FILE *udf, long idx, const char *name, const char *slot) {
+  long j, l;
+  char fb[128], fbwhat[160];
+  for (j = 0, l = 0; l < idx; l++) if (XKIND[l] != XK_DEFAULT) j++;
+  if (strcmp(name, "Tv") == 0 || strcmp(name, "Te") == 0) {
+    snprintf(fb, sizeof(fb), "C_T(c, t)");
+    snprintf(fbwhat, sizeof(fbwhat), "as FLUENT's T: FLUENT solves no %s here", name);
+  } else {
+    snprintf(fb, sizeof(fb), "warp_own(%ld, c, t)", idx);
+    snprintf(fbwhat, sizeof(fbwhat), "as CFDWARP's own value: FLUENT solves no %s here", name);
+  }
+  if (XKIND[idx] == XK_K || XKIND[idx] == XK_PSI)
+    fprintf(udf,
+      "  if (NNULLP(THREAD_STORAGE(t, %s))) { %s = %s(c, t); warp_xsay(%ld, 1, \"%s\", \"from FLUENT's %s\"); }\n"
+      "  else { %s = %s; warp_xsay(%ld, 2, \"%s\", \"%s\"); }\n",
+      xturb_sv(XKIND[idx]), slot, xturb_acc(XKIND[idx]), j, name, xturb_acc(XKIND[idx]),
+      slot, fb, j, name, fbwhat);
+  else if (XUDS[idx] >= 0)
+    fprintf(udf,
+      "  if (N_UDS > %ld && NNULLP(THREAD_STORAGE(t, SV_UDS_I(%ld)))) { %s = C_UDSI(c, t, %ld); warp_xsay(%ld, 1, \"%s\", \"from FLUENT's User Scalar %ld\"); }\n"
+      "  else { %s = %s; warp_xsay(%ld, 2, \"%s\", \"%s\"); }\n",
+      XUDS[idx], XUDS[idx], slot, XUDS[idx], j, name, XUDS[idx],
+      slot, fb, j, name, fbwhat);
+  else
+    fprintf(udf,
+      "  %s = %s; warp_xsay(%ld, 2, \"%s\", \"%s (no UDS given by -uds)\");\n",
+      slot, fb, j, name, fbwhat);
+}
+
 static void write_fluent2warp_udf_file(const char *udf_filename, const char *vars_fluid_str,
                                        char **varnames, long numvars, long numdim, long numspec,
                                        double xstation, double *dx1mean, double *dx2mean,
@@ -1116,62 +1986,20 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
                                        long nf, long windowis, long windowie, long iter,
                                        double effiter_U, double effiter_R, double CFL,
                                        double dxwarp, double dxfluent, long numfaces,
-                                       int CLAMP, double pfloor, double tfloor,
-                                       double pmean) {
+                                       char **emfnames, long numemf, const char *vars_emfield_str,
+                                       long nfe, double Lc, double effU_emf, double effR_emf) {
   FILE *udf;
-  long cnt, spec, reclen, fidx;
-  double hmax, dxscale;
-  char pscalestr[32];
+  long cnt, reclen, fidx, e;
+  double hmax, dxscale, wfixed;
   char flname[64];
-  char editnote[900];
-  long nleft;
 
-  /* validate -fluentspecies against the CFDWARP species list */
-  if (FLSPEC[0] != '\0') {
-    for (cnt = 0; cnt < numvars; cnt++) {
-      if (strncmp(varnames[cnt], "w_", 2) != 0) continue;
-      if (fluent_species_index(varnames[cnt], NULL, 0) < 0) {
-        fprintf(stderr,
-          "\n\n-fluentspecies does not name the CFDWARP species %s.\n"
-          "The list given was \"%s\". It must contain every CFDWARP species, spelled\n"
-          "as FLUENT spells it, in the order your FLUENT mixture material lists them\n"
-          "(bulk species last). Nothing was written.\n\n",
-          varnames[cnt], FLSPEC);
-        exit (EXIT_FAILURE);
-      }
-    }
-  }
-  nleft = 0;
-  strcpy(editnote, "   WHAT YOU STILL HAVE TO EDIT: ");
-  if (!ZONEID_GIVEN)    { strcat(editnote, "WARP_ZONE_ID"); nleft++; }
-  if (!XINTERVAL_GIVEN) { strcat(editnote, nleft ? ", WARP_INTERVAL" : "WARP_INTERVAL"); nleft++; }
-  if (FLSPEC[0] == '\0') {
-    strcat(editnote, nleft ? ",\n   and the FLUENT species indices in warp_fill_record()"
-                           : "the FLUENT species indices in\n   warp_fill_record()");
-    nleft++;
-  }
-  if (nleft == 0)
-    strcpy(editnote,
-      "   NOTHING IS LEFT TO EDIT IN THIS FILE.  The zone ID, the exchange interval\n"
-      "   and the CFDWARP-to-FLUENT species mapping -- the three things this tool\n"
-      "   cannot read out of the CFDWARP interpolation file -- were all given on the\n"
-      "   warp2fluent command line and are baked in below.  Regenerating with the\n"
-      "   same flags reproduces this file, so there is no hand edit to lose.\n");
-  else
-    strcat(editnote,
-      ".\n   Pass -zone, -interval and -fluentspecies to warp2fluent instead and it\n"
-      "   will bake them in, which survives the next regeneration; a hand edit does\n"
-      "   not, because this whole block is rewritten every time the tool runs.\n");
-
-
-  if (pmean > 0.0) sprintf(pscalestr, "%.3E", pmean);
-  else             strcpy(pscalestr, "the interface");
   udf = fopen(udf_filename, "w");
   if (!udf) {
     fprintf(stderr, "Could not open %s for writing\n", udf_filename);
     return;
   }
-  reclen = numvars + (numdim + 1) * numdim; /* vars, then x, dx1, dx2 [, dx3] */
+  /* vars, then x, dx1, dx2 [, dx3], then the EMField variables if any */
+  reclen = numvars + (numdim + 1) * numdim + numemf;
   hmax = 0.0;
   for (cnt = 0; cnt < numdim; cnt++)
     hmax = max(hmax, fabs(dx1mean[cnt]) + fabs(dx2mean[cnt]) + fabs(dx3mean[cnt]));
@@ -1183,42 +2011,39 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "   FLUENT UDF generated by CFDWARP tools/warp2fluent.c -- do not edit by hand,\n"
     "   it is rewritten every time warp2fluent runs.\n"
     "\n"
-    "   It writes a CFDWARP interpolation file from a FLUENT boundary zone, to be\n"
+    "   It writes a CFDWARP interpolation file from FLUENT's FIRST SOLVED CELLS,\n"
+    "   the fluid cells that share a face with the link zone WARP_LINK_ZONE, to be\n"
     "   read back on the CFDWARP side with\n"
     "       ReadInterpolationFileZone(\"%s\", is,js, ie,je);\n"
-    "   inside Cycle(). The record layout and the vars_fluid string below were taken\n"
-    "   from the CFDWARP interpolation file this tool just read, so they match that\n"
-    "   run by construction. Regenerate this file whenever the CFDWARP species list,\n"
-    "   the number of dimensions or the fluid module changes.\n"
+    "   inside Cycle(), on the CFDWARP node plane those cells are centred on. The\n"
+    "   record layout and the vars_fluid string below were taken from the CFDWARP\n"
+    "   interpolation file this tool just read, so they match that run by\n"
+    "   construction. Regenerate this file whenever the CFDWARP species list, the\n"
+    "   number of dimensions or the fluid module changes.\n"
     "\n"
-    "%s"
+    "   NOTHING IS LEFT TO EDIT IN THIS FILE: everything case-specific came from\n"
+    "   the warp2fluent command line.\n"
     "\n"
-    "   HOW TO LOAD IT.  Interpreted or compiled, either works, and this file no\n"
-    "   longer resolves anything against UDF.c, so the two can even be loaded in\n"
-    "   the other order.  Under Function Hooks -> Execute At End select BOTH\n"
-    "   warp_exchange (this file) and warp_reload_at_end (UDF.c); the list takes\n"
-    "   several entries and each half of the exchange needs its own.\n"
-    "     interpreted, serial : leave WARP_PRINT at printf and WARP_USE_RENAME at 0\n"
-    "     compiled, or any parallel run : WARP_PRINT Message, WARP_USE_RENAME 1\n"
-    "   A parallel run has to be compiled whatever these say: the PRF_CSEND and\n"
-    "   PRF_CRECV block below is not something the interpreter accepts.\n"
+    "   HOW TO LOAD IT.  Compile it together with UDF.c (the two do not refer to\n"
+    "   each other's symbols).  Under Function Hooks -> Execute At End select BOTH\n"
+    "   warp_exchange (this file) and warp_reload_at_end (UDF.c); with\n"
+    "   WARP_COUPLED 0 select write_cfdwarp_interpolation_file instead.\n"
     "%s"
     "   ------------------------------------------------------------------------- */\n"
     "\n"
     "#include \"udf.h\"\n"
+    "#include <stdlib.h>   /* qsort, bsearch, realloc: the link-layer vertex set */\n"
+    "#include <stdint.h>   /* uintptr_t */\n"
     "\n"
-    "/* ===================== USER SETTINGS ===================================== */\n"
-    "#define WARP_ZONE_ID   %-3d                /* FLUENT zone ID of the interface */\n"
+    "/* ===================== SETTINGS ========================================== */\n"
+    "#define WARP_LINK_ZONE %-3d                /* FLUENT cell zone ID of the link layer */\n"
     "#define WARP_INTERVAL  %-3d                /* FLUENT %s per exchange */\n"
     "#define WARP_FILENAME  \"%s\"\n"
     "\n"
-    "/* Steady or transient FLUENT run.  FLUENT calls DEFINE_EXECUTE_AT_END once\n"
-    "   per ITERATION when the solver is steady and once per TIME STEP when it is\n"
-    "   transient, and there is nothing in the API that says which is happening,\n"
-    "   so it is set here by warp2fluent -transient and the same value is baked\n"
-    "   into UDF.c.  At 0 in a transient run WARP_INTERVAL silently becomes a\n"
-    "   number of time steps divided by the inner iteration count, and FLUENT\n"
-    "   marches physical time whether or not CFDWARP has answered.\n"
+    "/* Steady or transient FLUENT run (warp2fluent -transient).  FLUENT calls\n"
+    "   DEFINE_EXECUTE_AT_END once per ITERATION when the solver is steady and once\n"
+    "   per TIME STEP when it is transient, and nothing in the API says which is\n"
+    "   happening, so it is baked in here and into UDF.c.\n"
     "     WARP_TRANSIENT 0  count iterations, look once per iteration, never wait\n"
     "     WARP_TRANSIENT 1  count time steps; the profile is installed by\n"
     "                       warp_wait_and_load in UDF.c, an Adjust hook that\n"
@@ -1229,35 +2054,19 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "#define WARP_TRANSIENT %d\n"
     "\n"
     "/* Rendezvous with a CFDWARP run going on at the same time.\n"
-    "     WARP_COUPLED 0  one-shot: write WARP_FILENAME every WARP_INTERVAL\n"
-    "                     %s and never wait for anybody. This is what this\n"
-    "                     file did before the rendezvous was added.\n"
-    "     WARP_COUPLED 1  take turns with CFDWARP through the directory below.\n"
-    "   WARP_XCHG must name the same directory the CFDWARP-side exchange.sh uses,\n"
-    "   as seen from the directory FLUENT was started from. */\n"
-    "#define WARP_COUPLED   1\n"
+    "     WARP_COUPLED 0  one-way, set by hand here and in UDF.c: write WARP_FILENAME every\n"
+    "                     WARP_INTERVAL %s and never wait for anybody.\n"
+    "     WARP_COUPLED 1  take turns with CFDWARP through the directory below. */\n"
+    "#define WARP_COUPLED   %d\n"
     "#define WARP_XCHG      \"xchg\"\n"
     "\n"
-    "/* Where the messages of this file go, exactly as in UDF.c. Set to one of:\n"
-    "       printf      interpreted UDF, serial              (default)\n"
-    "       Message     compiled UDF, and any parallel run\n"
-    "       warp_noop   silent, if the interpreter refuses both\n"
-    "   Nothing else in this file depends on the choice. */\n"
+    "/* Where the messages of this file go: Message for a compiled UDF and any\n"
+    "   parallel run, printf for an interpreted serial one, warp_noop for none. */\n"
     "#define WARP_PRINT printf\n"
     "\n"
     "/* 1 publishes every file by writing a temporary name and rename()ing it, so\n"
-    "   the payload appears whole or not at all.  0 writes each file under its final\n"
-    "   name instead, for the interpreter, whose C library does not include\n"
-    "   rename().  The default is 1, which is right for a compiled UDF and for any\n"
-    "   parallel run; set it to 0 only for an interpreted serial run, together with\n"
-    "   WARP_PRINT printf above.\n"
-    "   At 0 the payload grows in place under the name CFDWARP will open, so a peer\n"
-    "   that looks at the directory rather than waiting on the stamp -- or a stamp\n"
-    "   published early, which is what the rank guard in warp_collect_and_write()\n"
-    "   below exists to prevent -- can see a half-written file.  The zero-byte stamp\n"
-    "   needs no rename of its own: it is whole the instant it exists.  The names\n"
-    "   carry the exchange number and are never reused, so there is no stale file to\n"
-    "   mistake for a fresh one. */\n"
+    "   the payload appears whole or not at all.  0 writes it under its final name,\n"
+    "   for the interpreter only, whose C library has no rename(). */\n"
     "#define WARP_USE_RENAME 1\n"
     "/* ========================================================================= */\n"
     "\n"
@@ -1266,66 +2075,78 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "   of its own so that this file and UDF.c can be compiled together. */\n"
     "void warp_noop_f2w() { }\n"
     "\n",
-    "fluent2warp.interpolation", editnote,
+    "fluent2warp.interpolation",
     TRANSIENT ?
-      "   THIS IS THE TRANSIENT BUILD (warp2fluent -transient).  A third hook has\n"
+      "\n   THIS IS THE TRANSIENT BUILD (warp2fluent -transient).  A third hook has\n"
       "   to be selected as well: warp_wait_and_load from UDF.c, under Function\n"
       "   Hooks -> Adjust.  In a transient run Execute At End fires once per TIME\n"
-      "   STEP, after the step has been solved, so it is too late to install an\n"
-      "   inflow profile there; the Adjust hook installs it at the start of the\n"
+      "   STEP, after the step has been solved, so it is too late to install the\n"
+      "   CFDWARP state there; the Adjust hook installs it at the start of the\n"
       "   step and blocks until CFDWARP has sent it.  Both generated files must\n"
       "   be COMPILED, not interpreted: that wait uses nanosleep().\n"
       : "",
-    ZONEID, XINTERVAL,
+    LINKZONE, XINTERVAL,
     TRANSIENT ? "time steps" : "iterations",
     "fluent2warp.interpolation", TRANSIENT,
-    TRANSIENT ? "time steps" : "iterations");
+    TRANSIENT ? "time steps" : "iterations", 1);
 
   fprintf(udf,
     "#define WARP_NUMVARS   %ld    /* doubles per record, variables part          */\n"
     "#define WARP_ND        %ld    /* CFDWARP number of dimensions                */\n"
     "#define WARP_NS        %ld    /* CFDWARP number of species                   */\n"
     "#define WARP_RECLEN    %ld    /* WARP_NUMVARS + (WARP_ND+1)*WARP_ND          */\n"
-    "#define WARP_MAXFACES  %ld    /* faces in the -m mesh, x4 headroom           */\n"
+    "#define WARP_MAXFACES  %ld    /* records held: link cells in -m, x8          */\n"
     "\n"
-    "/* x of the shared interface, taken from the CFDWARP interpolation file. */\n"
-    "#define WARP_XSTATION  %.8E\n"
+    "/* x of the CFDWARP plane the -ii file was written from, which is where the\n"
+    "   link-cell centres sit.  Printed in the banner only: every record carries\n"
+    "   the centroid of its own cell. */\n"
+    "#define WARP_XWRITE    %.8E\n"
     "\n"
-    "/* dx1 and dx2 are the support of the weight CFDWARP gives this file's points.\n"
-    "   read_data_file_interpolation_zone() forms w = max(1e-16, max(3e-4 - 1e-5 s,\n"
-    "   1 - s)) with s the offset from the node measured in units of [dx1 dx2], so\n"
-    "   the support is a tent that reaches zero one dx away, and the cutoff radius\n"
-    "   sqrt(1.1 sum_dim (|dx1|+|dx2|)^2) only decides which points are looked at.\n"
-    "   The tent has to be wide enough that every CFDWARP node sees at least one\n"
-    "   FLUENT face -- half the FLUENT spacing, %.3E m here -- and narrow enough\n"
-    "   that it does not reach the neighbouring CFDWARP node, %.3E m away, or the\n"
-    "   read is a smoother rather than an identity and the CFDWARP residual never\n"
-    "   settles.  The values below are the CFDWARP cell size scaled to sit in the\n"
-    "   middle of that window; the raw cell size is the scale 1.0 case, and it is\n"
-    "   already slightly too wide.%s */\n"
-    "#define WARP_DXSCALE   %.8E   /* applied below, kept visible on purpose */\n",
-    numvars, numdim, numspec, reclen, 4*numfaces+16, xstation, 0.5*dxfluent, dxwarp,
+    "/* dx1, dx2 [, dx3] are the support of the weight CFDWARP gives this file's\n"
+    "   points.  read_data_file_interpolation_zone() forms w = max(1e-16, max(3e-4\n"
+    "   - 1e-5 s, 1 - s)) with s the offset from the node measured in units of\n"
+    "   [dx1 dx2 dx3], and only looks at points closer than\n"
+    "   sqrt(1.1 sum_dim (|dx1|+|dx2|+|dx3|)^2).  warp_set_local_support() below\n"
+    "   rewrites them for every record from the local spacing of the cells; the\n"
+    "   constants here are only the fallback for a sweep of fewer than 3 cells.\n"
+    "   They are the CFDWARP cell size scaled to sit between half the FLUENT\n"
+    "   spacing, %.3E m, and the CFDWARP spacing, %.3E m.%s */\n"
+    "#define WARP_DXSCALE   %.8E\n",
+    numvars, numdim, numspec, reclen, max(8*numfaces+16, RN_N+16), xstation, 0.5*dxfluent, dxwarp,
     (0.5*dxfluent < 0.5*dxwarp) ? "" :
-      "\n   WARNING: the FLUENT interface mesh is not finer than the CFDWARP one, so\n"
-      "   no dx satisfies both ends of that window.  The read is unavoidably a\n"
-      "   smoother: judge convergence on the interface movement per exchange\n"
-      "   rather than on the CFDWARP residual.", dxscale);
+      "\n   WARNING: the FLUENT link layer is not finer than the CFDWARP plane.",
+    dxscale);
+  if (numemf > 0)
+    fprintf(udf,
+      "\n"
+      "/* The EMField variables (%s) ride at the END of each record, after its\n"
+      "   geometry, so WARP_RECLEN above is WARP_NUMVARS + (WARP_ND+1)*WARP_ND +\n"
+      "   WARP_NEMF.  warp_write_file() writes them as CFDWARP's second, EMField\n"
+      "   section, with the same points and supports as the fluid one, and only if\n"
+      "   FLUENT solves at least one of them (WARP_EMF_ON); otherwise it writes\n"
+      "   vars_emfield=\"NONE\" and CFDWARP's zone read leaves its EMField alone. */\n"
+      "#define WARP_NEMF      %ld\n"
+      "#define WARP_IEMF      (WARP_NUMVARS + (WARP_ND+1)*WARP_ND)\n"
+      "#define WARP_NFE       %ld    /* nfe, Lc and the effiter_*_emfield of the -ii file:   */\n"
+      "#define WARP_LC        %.8E   /* CFDWARP's zone read takes the last two over */\n"
+      "#define WARP_EFFU_EMF  %.8E\n"
+      "#define WARP_EFFR_EMF  %.8E\n",
+      vars_emfield_str, numemf, nfe, Lc, effU_emf, effR_emf);
   for (cnt = 0; cnt < numdim; cnt++)
     fprintf(udf, "#define WARP_DX1_%ld    %.8E   /* %.8E * WARP_DXSCALE */\n",
             cnt, dx1mean[cnt]*dxscale, dx1mean[cnt]);
   for (cnt = 0; cnt < numdim; cnt++)
     fprintf(udf, "#define WARP_DX2_%ld    %.8E   /* %.8E * WARP_DXSCALE */\n",
             cnt, dx2mean[cnt]*dxscale, dx2mean[cnt]);
-  /* dx3 exists only in 3D.  Left at zero -- which is what this tool used to
-     write into every record -- it makes the matrix [dx1 dx2 dx3] that
-     find_interpolation_weight() inverts singular, and the CFDWARP side stops
-     on a zero determinant at the first zone read. */
+  /* dx3 exists only in 3D.  Left at zero it makes the matrix [dx1 dx2 dx3] that
+     find_interpolation_weight() inverts singular, and the CFDWARP side stops on
+     a zero determinant at the first zone read. */
   if (numdim > 2)
     for (cnt = 0; cnt < numdim; cnt++)
       fprintf(udf, "#define WARP_DX3_%ld    %.8E   /* %.8E * WARP_DXSCALE */\n",
               cnt, dx3mean[cnt]*dxscale, dx3mean[cnt]);
 
-  /* Unit vectors of the two support directions */
+  /* Unit vectors of the support directions */
   {
     double n1, n2;
     n1 = 0.0; n2 = 0.0;
@@ -1344,34 +2165,50 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
       for (cnt = 0; cnt < numdim; cnt++)
         fprintf(udf, "#define WARP_DX3U_%ld   %.8E\n", cnt,
                 (n3 > 0.0) ? dx3mean[cnt]/n3 : (cnt == 2 ? 1.0 : 0.0));
-    }
-    /* The three lists below are what the warp_dxNu[] arrays are built from, so
-       that one declaration serves both 2D and 3D. */
-    if (numdim > 2) {
       fprintf(udf, "#define WARP_DX1U      WARP_DX1U_0, WARP_DX1U_1, WARP_DX1U_2\n");
       fprintf(udf, "#define WARP_DX2U      WARP_DX2U_0, WARP_DX2U_1, WARP_DX2U_2\n");
       fprintf(udf, "#define WARP_DX3U      WARP_DX3U_0, WARP_DX3U_1, WARP_DX3U_2\n");
-      fprintf(udf, "#define WARP_DX2MAG    sqrt(WARP_DX2_0*WARP_DX2_0 + WARP_DX2_1*WARP_DX2_1"
-                   " + WARP_DX2_2*WARP_DX2_2)\n");
     } else {
       fprintf(udf, "#define WARP_DX1U      WARP_DX1U_0, WARP_DX1U_1\n");
       fprintf(udf, "#define WARP_DX2U      WARP_DX2U_0, WARP_DX2U_1\n");
-      fprintf(udf, "#define WARP_DX2MAG    sqrt(WARP_DX2_0*WARP_DX2_0 + WARP_DX2_1*WARP_DX2_1)\n");
     }
   }
-  fprintf(udf,
-    "\n/* WARP_LOCALDX 1: the constants above are NOT what is sent.  Every face gets\n"
-    "   its own dx1 and dx2, scaled to the local spacing of the interface mesh by\n"
-    "   warp_set_local_support() below; they coincide with the constants only on a\n"
-    "   uniform interface.  One pair taken from the MEAN spacing cannot serve a mesh\n"
-    "   clustered at the wall: it is several times too wide at the wall, where the\n"
-    "   read then averages a dozen faces, and several times too narrow in the core,\n"
-    "   where read_data_file_interpolation_zone() finds no face inside the cutoff\n"
-    "   radius and leaves the CFDWARP node UNTOUCHED -- silently, because a node that\n"
-    "   accumulated zero weight is simply skipped, with no message on either side.\n"
-    "   Set this to 0, or regenerate with warp2fluent -globaldx, to get the old\n"
-    "   single-pair behaviour back for comparison. */\n"
-    "#define WARP_LOCALDX   %d\n", GLOBALDX ? 0 : 1);
+
+  /* The CFDWARP nodes of the -ii file with the directions of their own grid lines
+     (t=2022 post 163).  warp_set_local_support() orients the support of each
+     record along the grid lines of the CFDWARP node nearest to it, so that an
+     interface that is not a plane -- a staircase, a curve following a wall, a
+     curvilinear CFDWARP grid -- gets the right directions everywhere instead of
+     their average over the interface. */
+  {
+    long l, dd;
+    double nrm;
+    fprintf(udf,
+      "\n/* The %ld CFDWARP nodes of the -ii file: x[WARP_ND], then the unit vectors\n"
+      "   along its i, j [, k] grid lines there (dx1, dx2 [, dx3] of the file,\n"
+      "   normalised).  warp_set_local_support() takes the directions of the\n"
+      "   support of each record from the nearest of these nodes. */\n"
+      "#define WARP_NSEED     %ld\n"
+      "#define WARP_SEEDLEN   (WARP_ND*(WARP_ND+1))\n"
+      "static const double warp_seed[%ld] = {\n",
+      WSEED_N, WSEED_N, WSEED_N > 0 ? WSEED_N*numdim*(numdim+1) : 1);
+    if (WSEED_N == 0) fprintf(udf, "  0.0\n");
+    for (l = 0; l < WSEED_N; l++) {
+      const double *s = &WSEED[l*numdim*(numdim+1)];
+      fprintf(udf, " ");
+      for (dd = 0; dd < numdim; dd++) fprintf(udf, " %.10e,", s[dd]);
+      for (cnt = 1; cnt <= numdim; cnt++) {
+        nrm = 0.0;
+        for (dd = 0; dd < numdim; dd++) nrm += sqr(s[cnt*numdim+dd]);
+        nrm = sqrt(nrm);
+        for (dd = 0; dd < numdim; dd++)
+          fprintf(udf, " %.10e%s", nrm > 0.0 ? s[cnt*numdim+dd]/nrm : (dd == cnt-1 ? 1.0 : 0.0),
+                  (l == WSEED_N-1 && cnt == numdim && dd == numdim-1) ? "" : ",");
+      }
+      fprintf(udf, "\n");
+    }
+    fprintf(udf, "};\n");
+  }
 
   /* Same stamp UDF.c carries */
   {
@@ -1403,68 +2240,25 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     fprintf(udf,
       "\n"
       "/* ---- what a usable record has to look like ------------------------------\n"
-      "   A record whose species mass fractions are all zero is the single most\n"
-      "   expensive thing this file can hand CFDWARP, because the complaint comes\n"
-      "   from somewhere else entirely.  read_data_file_interpolation_zone() runs\n"
-      "   with REFORMAT_INITVAR_SPECIES_SUM_CHECK switched off, so src/init.c does\n"
-      "   not object to fractions that do not sum to 1 -- it divides each of them by\n"
-      "   their sum.  With every fraction zero that is 0/0, the node is initialised\n"
-      "   with NaN, and the run dies a few lines later inside the thermodynamics:\n"
-      "       Couldn't find root for temperature in _T_from_w_h subroutine.\n"
-      "       T=-NAN  dT=-NAN\n"
-      "       CFDWARP fatal error. Exiting.\n"
-      "   naming neither the file, nor the boundary, nor the species.\n"
+      "   Refused, so that NOTHING is sent: any non-finite value, T below WARP_TMIN,\n"
+      "   absolute P below WARP_PMIN, species fractions summing to less than\n"
+      "   WARP_WSUMMIN.  A record with no species in it would reach CFDWARP as 0/0\n"
+      "   and die far from here, in _T_from_w_h, naming neither file nor species.\n"
       "\n"
-      "   Flooring each fraction at a tiny positive number, which is what this file\n"
-      "   did up to 2026-08-25, is not a guard: %ld fractions all equal to 1e-30 sum\n"
-      "   to %ld"
-      "e-30 and normalise to 1/%ld each, so CFDWARP silently receives an\n"
-      "   invented equimolar mixture instead of an error.  A bad record is refused\n"
-      "   here instead, at the only place that still knows which face it came from.\n"
-      "\n"
-      "   Rejected: any non-finite value, T below WARP_TMIN, absolute P below\n"
-      "   WARP_PMIN, species fractions summing to less than WARP_WSUMMIN.\n"
-      "   Warned about but sent: a species sum that is positive but not 1 -- that is\n"
-      "   a FLUENT mixture with fewer species than CFDWARP, and it is renormalised\n"
-      "   here so that what CFDWARP stores is what this file measured. */\n"
+      "   Then, for a record that passed, every species fraction is raised to at\n"
+      "   least WARP_WFLOOR and the fractions are renormalised.  A single fraction\n"
+      "   of exactly 0 is otherwise legal here and fatal in CFDWARP, whose\n"
+      "   positivity-preserving scheme stops on it with \"Init variable #k must be\n"
+      "   set to a positive value\" (super-41's pff1, t=2022 post 88).  The floor\n"
+      "   cannot invent a composition: a record whose species sum to nothing is\n"
+      "   refused by the sum check first.  How many fractions were raised is\n"
+      "   printed on every exchange. */\n"
       "#define WARP_TMIN      1.0e-03   /* K,  below this it is not a temperature */\n"
       "#define WARP_PMIN      1.0e-03   /* Pa, absolute, after adding warp_Pop    */\n"
       "#define WARP_WSUMMIN   1.0e-06   /* below this the fractions carry nothing */\n"
       "#define WARP_WSUMTOL   1.0e-03   /* |sum-1| tolerated without a warning    */\n"
+      "#define WARP_WFLOOR    1.0e-30   /* smallest species fraction sent         */\n"
       "#define WARP_BIG       1.0e+300  /* NaN compares false against both ends   */\n"
-      "\n"
-      "/* ---- clamping instead of refusing ---------------------------------------\n"
-      "   With WARP_CLAMP 1 a P or T below its limit is raised to the floor below\n"
-      "   and SENT, instead of stopping the exchange.  It is off by default and it\n"
-      "   should stay off until you know WHY the value is low, because a floor does\n"
-      "   not repair the record -- it only stops this file objecting to it.  What\n"
-      "   CFDWARP then stores at that node is the floor, as a measurement.\n"
-      "\n"
-      "   Pick the floor at the scale of the flow, not at the scale of the check.\n"
-      "   WARP_PMIN is 1e-3 Pa because that is where a number stops being a\n"
-      "   pressure at all; a floor of 1e-3 Pa on an interface running near %s Pa\n"
-      "   punches a seven-decade hole in the profile and CFDWARP believes it.  The\n"
-      "   default below is instead the smallest absolute pressure in the CFDWARP\n"
-      "   interpolation file this UDF was generated from, so a clamped face at\n"
-      "   least lands in the range the rest of the interface occupies.  Override\n"
-      "   both with -pfloor and -tfloor, or edit them here.\n"
-      "\n"
-      "   A clamped sweep says so on EVERY exchange, not once.  That is deliberate:\n"
-      "   the count is the only record that the profile CFDWARP converged on was\n"
-      "   partly invented here.\n"
-      "\n"
-      "   Species get no floor from WARP_CLAMP, because there is no honest one.  A\n"
-      "   tiny value on every fraction is precisely the equimolar invention\n"
-      "   described above: %ld fractions at 1e-30 renormalise to 1/%ld each, and the\n"
-      "   record then looks perfectly well formed.  To substitute a composition you\n"
-      "   have to name it: set WARP_WCLAMP 1 and put the mass fractions in\n"
-      "   WARP_WFALLBACK, in the vars_fluid order listed just below.  Left as it is,\n"
-      "   a face carrying no species is still refused. */\n"
-      "#define WARP_CLAMP     %d         /* 1: floor P and T instead of refusing   */\n"
-      "#define WARP_PFLOOR    %.8E   /* Pa, absolute. Used only if WARP_CLAMP  */\n"
-      "#define WARP_TFLOOR    %.8E   /* K.  Used only if WARP_CLAMP            */\n"
-      "#define WARP_WCLAMP    0         /* 1: use WARP_WFALLBACK below            */\n"
-      "/* #define WARP_WFALLBACK 0.0, 0.0, 0.0, 0.233, 0.767 */\n"
       "\n"
       "#define WARP_IP        %ld    /* index of P in a record, -1 if absent  */\n"
       "#define WARP_IT        %ld    /* index of T                            */\n"
@@ -1474,22 +2268,18 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
       "static double warp_buf[WARP_MAXFACES * WARP_RECLEN];\n"
       "static int    warp_nrec = 0;\n"
       "static int    warp_nbad = 0;    /* records refused in this sweep          */\n"
+      "static int    warp_nover = 0;   /* cells found past WARP_MAXFACES         */\n"
       "static int    warp_nwarn = 0;   /* records renormalised in this sweep     */\n"
+      "static int    warp_nfloor = 0;  /* species fractions raised to WARP_WFLOOR */\n"
       "static char   warp_why[256];    /* why the first refused one was refused  */\n"
       "static int    warp_stamped = 0; /* generation banner printed once yet?     */\n"
-      "static double warp_Pop  = 0.0;   /* FLUENT operating pressure, added to F_P */\n"
-      "static int    warp_nclamp = 0;   /* records floored in this sweep           */\n"
-      "static char   warp_clamped[256]; /* what the first floored one looked like  */\n"
-      "static double warp_pmin_seen = 0.0; /* lowest absolute P this sweep saw     */\n"
-      "static int    warp_nzerop = 0;   /* faces whose absolute P was exactly 0    */\n"
-      "#if WARP_LOCALDX\n"
+      "static double warp_Pop  = 0.0;   /* FLUENT operating pressure, added to C_P */\n"
       "static const double warp_dx1u[WARP_ND] = { WARP_DX1U };\n"
       "static const double warp_dx2u[WARP_ND] = { WARP_DX2U };\n"
       "#if WARP_ND > 2\n"
       "static const double warp_dx3u[WARP_ND] = { WARP_DX3U };\n"
       "#endif\n"
       "static int    warp_dx_reported = 0;  /* the support banner, printed once    */\n"
-      "#endif\n"
       "\n"
       "/* isnan() and isfinite() are not reliably available to the interpreter.  NaN\n"
       "   compares false against everything, so this one test catches NaN and both\n"
@@ -1499,25 +2289,7 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
       "  if (v > -WARP_BIG && v < WARP_BIG) return 1;\n"
       "  return 0;\n"
       "}\n"
-      "\n"
-      "#if WARP_CLAMP || WARP_WCLAMP\n"
-      "/* Remember the first floored face of the sweep and count the rest.  Reached\n"
-      "   only from the WARP_CLAMP and WARP_WCLAMP branches, so it is compiled with\n"
-      "   them: gcc -Wall does warn about an unused static function, and leaving\n"
-      "   this one unconditional put a fresh warning in every default build.  An\n"
-      "   #if is safe here for the same reason it is safe around warp_exists() --\n"
-      "   this is a plain static, not a DEFINE_ hook, so Build's text scan of this\n"
-      "   file never sees it and cannot declare a name the compiler then omits. */\n"
-      "static void warp_note_clamp(const char *what, double was, double now, double y)\n"
-      "{\n"
-      "  warp_nclamp = warp_nclamp + 1;\n"
-      "  if (warp_nclamp == 1)\n"
-      "    sprintf(warp_clamped, \"%%s = %%E raised to %%E at y=%%E\", what, was, now, y);\n"
-      "}\n"
-      "#endif\n"
-      "\n", (long)nw, (long)nw, (long)nw,
-           pscalestr, (long)nw, (long)nw, CLAMP, pfloor, tfloor,
-           iP, iT, iw, nw);
+      "\n", iP, iT, iw, nw);
   }
   fprintf(udf,
     "/* CFDWARP reads the variables in exactly this order, and takes the names from\n"
@@ -1527,51 +2299,190 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
   fprintf(udf, "*/\n\n");
 
   fprintf(udf,
+    "/* The vertices of the link layer, as a sorted array of node pointers, rebuilt\n"
+    "   before every sweep by warp_mark_link_nodes().  A cell that touches the link\n"
+    "   layer only at a vertex is a first solved cell too (t=2022 post 163): where the\n"
+    "   interface turns a corner, such a cell holds the CFDWARP boundary node that\n"
+    "   sits diagonally off the corner of the CFDWARP region, a node CFDWARP's 3x3\n"
+    "   stencil uses and that no face-sharing cell is centred on.  On a plane\n"
+    "   interface every cell sharing a vertex with the layer also shares a face with\n"
+    "   it, so nothing changes there.  In parallel the link cells are looped with\n"
+    "   begin_c_loop_int_ext, so that the copies of another partition's link cells\n"
+    "   mark the vertices they share with this partition's cells. */\n"
+    "static Node **warp_lnode = NULL;\n"
+    "static int    warp_nlnode = 0, warp_lnodecap = 0;\n"
+    "static int warp_ptrcmp(const void *a, const void *b)\n"
+    "{\n"
+    "  uintptr_t x = (uintptr_t)(*(Node * const *)a), y = (uintptr_t)(*(Node * const *)b);\n"
+    "  return (x > y) - (x < y);\n"
+    "}\n"
+    "static void warp_mark_link_nodes(Domain *d)\n"
+    "{\n"
+    "  Thread *t;\n"
+    "  cell_t c;\n"
+    "  int n, i, m;\n"
+    "  warp_nlnode = 0;\n"
+    "  thread_loop_c(t, d) {\n"
+    "    if (THREAD_ID(t) != WARP_LINK_ZONE) continue;\n"
+    "#if PARALLEL\n"
+    "    begin_c_loop_int_ext(c, t) {\n"
+    "#else\n"
+    "    begin_c_loop(c, t) {\n"
+    "#endif\n"
+    "      c_node_loop(c, t, n) {\n"
+    "        if (warp_nlnode == warp_lnodecap) {\n"
+    "          warp_lnodecap = warp_lnodecap > 0 ? 2*warp_lnodecap : 1024;\n"
+    "          warp_lnode = (Node **)realloc(warp_lnode, warp_lnodecap*sizeof(Node *));\n"
+    "        }\n"
+    "        warp_lnode[warp_nlnode++] = C_NODE(c, t, n);\n"
+    "      }\n"
+    "#if PARALLEL\n"
+    "    } end_c_loop_int_ext(c, t)\n"
+    "#else\n"
+    "    } end_c_loop(c, t)\n"
+    "#endif\n"
+    "  }\n"
+    "  if (warp_nlnode > 1) {\n"
+    "    qsort(warp_lnode, warp_nlnode, sizeof(Node *), warp_ptrcmp);\n"
+    "    for (i = 1, m = 1; i < warp_nlnode; i++)\n"
+    "      if (warp_lnode[i] != warp_lnode[m-1]) warp_lnode[m++] = warp_lnode[i];\n"
+    "    warp_nlnode = m;\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "/* 1 if cell c of thread t shares a face or a vertex with a cell of the link\n"
+    "   zone.  A boundary face has no cell on its other side and is skipped. */\n"
+    "static int warp_touches_link(cell_t c, Thread *t)\n"
+    "{\n"
+    "  int n;\n"
+    "  face_t f;\n"
+    "  Thread *tf, *to;\n"
+    "  Node *v;\n"
+    "  c_face_loop(c, t, n) {\n"
+    "    f  = C_FACE(c, t, n);\n"
+    "    tf = C_FACE_THREAD(c, t, n);\n"
+    "    if (BOUNDARY_FACE_THREAD_P(tf) || THREAD_T1(tf) == NULL) continue;\n"
+    "    if (F_C0(f, tf) == c && THREAD_T0(tf) == t) to = THREAD_T1(tf);\n"
+    "    else to = THREAD_T0(tf);\n"
+    "    if (to != NULL && THREAD_ID(to) == WARP_LINK_ZONE) return 1;\n"
+    "  }\n"
+    "  if (warp_nlnode > 0) {\n"
+    "    c_node_loop(c, t, n) {\n"
+    "      v = C_NODE(c, t, n);\n"
+    "      if (bsearch(&v, warp_lnode, warp_nlnode, sizeof(Node *), warp_ptrcmp) != NULL) return 1;\n"
+    "    }\n"
+    "  }\n"
+    "  return 0;\n"
+    "}\n"
+    "\n");
+
+  if (XNEXTRA > 0) {
+    long j;
+    fprintf(udf,
+      "/* ---- variables beyond velocity, P, T and the species (t=2022 post 161) ----\n"
+      "   Each is taken from FLUENT when FLUENT solves it in the cell's zone: k from\n"
+      "   C_K, psi from %s, the others from the user-defined scalar given below.\n"
+      "   Otherwise, decided cell by cell at run time, so the same UDF serves a\n"
+      "   laminar FLUENT case or one without the scalars:\n"
+      "     Tv, Te   FLUENT's T: its gas is then in thermal equilibrium\n"
+      "     others   CFDWARP's own value in the link cell next door, i.e. zero\n"
+      "              gradient across the link; this calls warp_link_target() in\n"
+      "              UDF.c, so the two files must be compiled into one library.\n"
+      "   Which source each one came from is printed once per FLUENT process. */\n",
+      PSIEPS ? "C_D (epsilon)" : "C_O (omega)");
+    fprintf(udf, "#define WARP_NXF2W %ld\n", XNEXTRA);
+    fprintf(udf,
+      "static int warp_xsaid[WARP_NXF2W];\n"
+      "static void warp_xsay(int j, int how, const char *name, const char *what)\n"
+      "{\n"
+      "  if (warp_xsaid[j] & how) return;\n"
+      "  warp_xsaid[j] = warp_xsaid[j] | how;\n"
+      "  WARP_PRINT(\"\\nwarp: %%s sent to CFDWARP %%s\\n\", name, what);\n"
+      "}\n"
+      "\n"
+      "/* the link cell across the face c shares with the link zone */\n"
+      "static int warp_link_nb(cell_t c, Thread *t, cell_t *cl, Thread **tl)\n"
+      "{\n"
+      "  int n;\n"
+      "  face_t f;\n"
+      "  Thread *tf;\n"
+      "  c_face_loop(c, t, n) {\n"
+      "    f  = C_FACE(c, t, n);\n"
+      "    tf = C_FACE_THREAD(c, t, n);\n"
+      "    if (BOUNDARY_FACE_THREAD_P(tf) || THREAD_T1(tf) == NULL) continue;\n"
+      "    if (F_C0(f, tf) == c && THREAD_T0(tf) == t) { *cl = F_C1(f, tf); *tl = THREAD_T1(tf); }\n"
+      "    else { *cl = F_C0(f, tf); *tl = THREAD_T0(tf); }\n"
+      "    if (*tl != NULL && THREAD_ID(*tl) == WARP_LINK_ZONE) return 1;\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "\n"
+      "extern double warp_link_target(int v, cell_t c, Thread *t);   /* in UDF.c */\n"
+      "\n"
+      "/* CFDWARP's own value of variable v (column v of UDF.c's list) next to c */\n"
+      "static double warp_own(int v, cell_t c, Thread *t)\n"
+      "{\n"
+      "  cell_t cl;\n"
+      "  Thread *tl;\n"
+      "  if (!warp_link_nb(c, t, &cl, &tl)) return 1.0e301;\n"
+      "  return warp_link_target(v, cl, tl);\n"
+      "}\n"
+      "\n");
+    (void)j;
+  }
+
+  if (RN_N > 0) write_exact_read_head(udf, varnames, numvars, numdim, numspec);
+  fprintf(udf,
     "/* Returns 1 if the record is usable, 0 if it must not be sent.  On 0 it has\n"
     "   put the reason in warp_why. */\n"
-    "static int warp_fill_record(double *r, face_t f, Thread *t)\n"
+    "static int warp_fill_record(double *r, cell_t c, Thread *t)\n"
     "{\n"
     "  real xc[ND_ND];\n"
     "  double wsum;\n"
     "  int k;\n"
-    "  F_CENTROID(xc, f, t);\n"
+    "  C_CENTROID(xc, c, t);\n"
     "\n");
-  spec = 0;
+  /* the mass fraction left to the one species of a FLUENT case with no species
+     model, once the fixed ones are taken off */
+  wfixed = 0.0;
+  for (e = 0; e < FLS_N; e++) if (FLS_FIXED[e]) wfixed += FLS_VAL[e];
   for (cnt = 0; cnt < numvars; cnt++) {
     if (strcmp(varnames[cnt], "V[0]") == 0)
-      fprintf(udf, "  r[%2ld] = F_U(f, t);                  /* %s */\n", cnt, varnames[cnt]);
+      fprintf(udf, "  r[%2ld] = C_U(c, t);                  /* %s */\n", cnt, varnames[cnt]);
     else if (strcmp(varnames[cnt], "V[1]") == 0)
-      fprintf(udf, "  r[%2ld] = F_V(f, t);                  /* %s */\n", cnt, varnames[cnt]);
+      fprintf(udf, "  r[%2ld] = C_V(c, t);                  /* %s */\n", cnt, varnames[cnt]);
     else if (strcmp(varnames[cnt], "V[2]") == 0)
-      fprintf(udf, "  r[%2ld] = F_W(f, t);                  /* %s */\n", cnt, varnames[cnt]);
+      fprintf(udf, "  r[%2ld] = C_W(c, t);                  /* %s */\n", cnt, varnames[cnt]);
     else if (strcmp(varnames[cnt], "P") == 0)
-      fprintf(udf, "  r[%2ld] = F_P(f, t) + warp_Pop;       /* P: F_P is gauge pressure, CFDWARP wants absolute */\n", cnt);
+      fprintf(udf, "  r[%2ld] = C_P(c, t) + warp_Pop;       /* P: C_P is gauge pressure, CFDWARP wants absolute */\n", cnt);
     else if (strcmp(varnames[cnt], "T") == 0)
-      fprintf(udf, "  r[%2ld] = F_T(f, t);                  /* T */\n", cnt);
+      fprintf(udf, "  r[%2ld] = C_T(c, t);                  /* T */\n", cnt);
+    else if (strncmp(varnames[cnt], "w_", 2) == 0 && numspec == 1)
+      fprintf(udf, "  r[%2ld] = 1.0;                        /* %s: single species, FLUENT solves no species equation */\n", cnt, varnames[cnt]);
     else if (strncmp(varnames[cnt], "w_", 2) == 0) {
+      e = fluent_species_entry(varnames[cnt]);
       fidx = fluent_species_index(varnames[cnt], flname, (long)sizeof(flname));
-      if (fidx >= 0)
-        fprintf(udf, "  r[%2ld] = F_YI(f, t, %ld);            /* %-4s <- FLUENT \"%s\" */\n",
-                cnt, fidx, varnames[cnt], flname);
+      if (e >= 0 && FLS_FIXED[e])
+        fprintf(udf, "  r[%2ld] = %.17E;  /* %s: not carried by FLUENT, fixed by -fluentspecies */\n",
+                cnt, FLS_VAL[e], varnames[cnt]);
+      else if (FLSPEC_NFL == 1)
+        fprintf(udf, "  r[%2ld] = %.17E;  /* %s <- FLUENT \"%s\", its only species: 1 minus the fixed ones */\n",
+                cnt, 1.0 - wfixed, varnames[cnt], flname);
       else
-        fprintf(udf, "  r[%2ld] = F_YI(f, t, %ld);            /* %s: CHECK the FLUENT species index */\n",
-                cnt, spec, varnames[cnt]);
-      spec++;
+        fprintf(udf, "  r[%2ld] = C_YI(c, t, %ld);            /* %-4s <- FLUENT \"%s\" */\n",
+                cnt, fidx, varnames[cnt], flname);
     }
-    else if (strcmp(varnames[cnt], "Tv") == 0)
-      fprintf(udf, "  r[%2ld] = F_T(f, t);                  /* Tv: FLUENT has no vibrational temperature, sending T */\n", cnt);
-    else if (strcmp(varnames[cnt], "Te") == 0)
-      fprintf(udf, "  r[%2ld] = F_T(f, t);                  /* Te: FLUENT has no electron temperature, sending T */\n", cnt);
-    else
-      fprintf(udf, "  r[%2ld] = 0.0;                        /* %s: NO FLUENT COUNTERPART, edit or drop it from vars_fluid */\n",
-              cnt, varnames[cnt]);
+    else {
+      /* k, psi, Tv, Te, ...: classified by classify_extra_vars() */
+      char slot[64];
+      snprintf(slot, sizeof(slot), "r[%2ld]", cnt);
+      write_extra_fill(udf, cnt, varnames[cnt], slot);
+    }
   }
   fprintf(udf,
     "\n"
-    "  /* x of the file point: the CFDWARP interface station, not the FLUENT one,\n"
-    "     so that the point lands on the CFDWARP boundary node. */\n"
-    "  r[WARP_NUMVARS + 0] = WARP_XSTATION;\n");
-  for (cnt = 1; cnt < numdim; cnt++)
+    "  /* x of the file point: the cell's own centroid */\n");
+  for (cnt = 0; cnt < numdim; cnt++)
     fprintf(udf, "  r[WARP_NUMVARS + %ld] = (double)xc[%ld];\n", cnt, cnt);
   for (cnt = 0; cnt < numdim; cnt++)
     fprintf(udf, "  r[WARP_NUMVARS + %ld*WARP_ND + %ld] = WARP_DX1_%ld;\n", (long)1, cnt, cnt);
@@ -1581,6 +2492,21 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     for (cnt = 0; cnt < numdim; cnt++)
       fprintf(udf, "  r[WARP_NUMVARS + 3*WARP_ND + %ld] = WARP_DX3_%ld;\n", cnt, cnt);
   }
+  if (numemf > 0) {
+    fprintf(udf,
+      "\n"
+      "  /* the EMField variables, after the geometry */\n");
+    for (cnt = 0; cnt < numemf; cnt++) {
+      char slot[64];
+      snprintf(slot, sizeof(slot), "r[WARP_IEMF + %ld]", cnt);
+      write_extra_fill(udf, numvars + cnt, emfnames[cnt], slot);
+    }
+  }
+  if (RN_N > 0)
+    fprintf(udf,
+      "\n"
+      "  /* -ri: move the record to the read node, adding the cell's gradient */\n"
+      "  if (warp_xr != NULL) warp_reconstruct(r, c, t, warp_xr);\n");
   fprintf(udf,
     "\n"
     "  /* ---- refuse anything CFDWARP cannot turn into a thermodynamic state ---- */\n"
@@ -1591,91 +2517,73 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "              k, r[k], (double)xc[1]);\n"
     "      return 0;\n"
     "    }\n"
-    "  }\n"
+    "  }\n");
+  if (numemf > 0)
+    fprintf(udf,
+      "  for (k = 0; k < WARP_NEMF; k++) {\n"
+      "    if (!warp_finite(r[WARP_IEMF + k])) {\n"
+      "      sprintf(warp_why,\n"
+      "              \"EMField variable %%d of the record is not a finite number (%%E) at y=%%E\",\n"
+      "              k, r[WARP_IEMF + k], (double)xc[1]);\n"
+      "      return 0;\n"
+      "    }\n"
+      "  }\n");
+  fprintf(udf,
     "#if WARP_IT >= 0\n"
     "  if (r[WARP_IT] < WARP_TMIN) {\n"
-    "#if WARP_CLAMP\n"
-    "    warp_note_clamp(\"T\", r[WARP_IT], WARP_TFLOOR, (double)xc[1]);\n"
-    "    r[WARP_IT] = WARP_TFLOOR;\n"
-    "#else\n"
     "    sprintf(warp_why, \"T = %%E K at y=%%E, which is not a temperature\",\n"
     "            r[WARP_IT], (double)xc[1]);\n"
     "    return 0;\n"
-    "#endif\n"
     "  }\n"
     "#endif\n"
     "#if WARP_IP >= 0\n"
-    "  /* The lowest absolute pressure this sweep saw, floored or not.  Reported\n"
-    "     every sweep: it is what says whether the interface is merely low or is\n"
-    "     sitting at exactly zero, and those two have different causes. */\n"
-    "  if (warp_nrec == 0 || r[WARP_IP] < warp_pmin_seen) warp_pmin_seen = r[WARP_IP];\n"
-    "  if (r[WARP_IP] == 0.0) warp_nzerop = warp_nzerop + 1;\n"
     "  if (r[WARP_IP] < WARP_PMIN) {\n"
-    "#if WARP_CLAMP\n"
-    "    warp_note_clamp(\"P\", r[WARP_IP], WARP_PFLOOR, (double)xc[1]);\n"
-    "    r[WARP_IP] = WARP_PFLOOR;\n"
-    "#else\n"
     "    sprintf(warp_why,\n"
-    "            \"absolute P = %%E Pa at y=%%E (F_P gauge %%E + operating %%E). \"\n"
+    "            \"absolute P = %%E Pa at y=%%E (C_P gauge %%E + operating %%E). \"\n"
     "            \"CFDWARP wants absolute pressure; check the FLUENT operating pressure\",\n"
     "            r[WARP_IP], (double)xc[1], r[WARP_IP] - warp_Pop, warp_Pop);\n"
     "    return 0;\n"
-    "#endif\n"
     "  }\n"
     "#endif\n"
     "#if WARP_NW > 0\n"
     "  wsum = 0.0;\n"
     "  for (k = 0; k < WARP_NW; k++) wsum = wsum + r[WARP_IW + k];\n"
     "  if (wsum < WARP_WSUMMIN) {\n"
-    "#if WARP_WCLAMP && defined(WARP_WFALLBACK)\n"
-    "    {\n"
-    "      static const double warp_wfb[] = { WARP_WFALLBACK };\n"
-    "      if ((int)(sizeof(warp_wfb)/sizeof(warp_wfb[0])) != (int)WARP_NW) {\n"
-    "        sprintf(warp_why,\n"
-    "                \"WARP_WFALLBACK lists %%d mass fractions but vars_fluid has %%d\",\n"
-    "                (int)(sizeof(warp_wfb)/sizeof(warp_wfb[0])), (int)WARP_NW);\n"
-    "        return 0;\n"
-    "      }\n"
-    "      for (k = 0; k < WARP_NW; k++) r[WARP_IW + k] = warp_wfb[k];\n"
-    "      wsum = 0.0;\n"
-    "      for (k = 0; k < WARP_NW; k++) wsum = wsum + r[WARP_IW + k];\n"
-    "      if (wsum < WARP_WSUMMIN) {\n"
-    "        sprintf(warp_why, \"WARP_WFALLBACK itself sums to %%E\", wsum);\n"
-    "        return 0;\n"
-    "      }\n"
-    "      warp_note_clamp(\"species sum\", 0.0, wsum, (double)xc[1]);\n"
-    "    }\n"
-    "#else\n"
     "    sprintf(warp_why,\n"
     "            \"the %%d species mass fractions sum to %%E at y=%%E. Either this \"\n"
-    "            \"FLUENT case carries no species, or the F_YI indices in \"\n"
-    "            \"warp_fill_record() do not name real FLUENT species\",\n"
+    "            \"FLUENT case carries no species, or -fluentspecies does not match \"\n"
+    "            \"the FLUENT mixture\",\n"
     "            (int)WARP_NW, wsum, (double)xc[1]);\n"
     "    return 0;\n"
-    "#endif\n"
     "  }\n"
     "  if (fabs(wsum - 1.0) > WARP_WSUMTOL) {\n"
     "    warp_nwarn = warp_nwarn + 1;\n"
     "    if (warp_nwarn == 1)\n"
     "      WARP_PRINT(\"\\nwarp: WARNING species fractions sum to %%E, not 1, at y=%%E;\"\n"
-    "                 \" renormalising. FLUENT has fewer species than CFDWARP, or an\"\n"
-    "                 \" F_YI index is wrong.\\n\", wsum, (double)xc[1]);\n"
+    "                 \" renormalising. FLUENT has fewer species than CFDWARP, or\"\n"
+    "                 \" -fluentspecies is wrong.\\n\", wsum, (double)xc[1]);\n"
+    "  }\n"
+    "  for (k = 0; k < WARP_NW; k++) {\n"
+    "    if (r[WARP_IW + k] < WARP_WFLOOR) {\n"
+    "      wsum = wsum - r[WARP_IW + k] + WARP_WFLOOR;\n"
+    "      r[WARP_IW + k] = WARP_WFLOOR;\n"
+    "      warp_nfloor = warp_nfloor + 1;\n"
+    "    }\n"
     "  }\n"
     "  for (k = 0; k < WARP_NW; k++) r[WARP_IW + k] = r[WARP_IW + k]/wsum;\n"
     "#else\n"
     "  wsum = 1.0;   /* no species in vars_fluid; silences an unused warning */\n"
     "  if (wsum < 0.0) return 0;\n"
     "#endif\n"
-    "  return 1;\n");
-  fprintf(udf, "}\n\n");
+    "  return 1;\n"
+    "}\n\n");
 
   fprintf(udf,
     "#if WARP_COUPLED\n"
     "/* Does a file exist?  fopen rather than stat or access, because those two\n"
-    "   are not reliably available to the interpreter.  This one and warp_stamp()\n"
-    "   below are used by the rendezvous only, so they are compiled with it.  They\n"
-    "   are plain static functions rather than DEFINE_ hooks, which is why an #if\n"
-    "   around them is safe -- see the note further down. */\n"
+    "   are not reliably available to the interpreter.  Plain static functions\n"
+    "   rather than DEFINE_ hooks, which is why an #if around them is safe -- see\n"
+    "   the note further down. */\n"
     "static int warp_exists(const char *path)\n"
     "{\n"
     "  FILE *fp;\n"
@@ -1721,14 +2629,54 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "  if (!fp) { WARP_PRINT(\"\\nwarp: cannot open %%s\\n\", tmpname); return; }\n"
     "  /* iter, CFL, effiter, windowis and windowie are the CFDWARP run's own state.\n"
     "     They are written here only so the header is well formed; CFDWARP must not\n"
-    "     adopt them on a zone read. */\n"
+    "     adopt them on a zone read. */\n");
+  if (numemf == 0)
+    fprintf(udf,
     "  fprintf(fp, \"WARPINTFORMAT001 numnodes=%%d nf=%%d nd=%%d ns=%%d\"\n"
     "              \" windowis=%%d windowie=%%d iter=%%d effiter_U=%%E effiter_R=%%E\"\n"
     "              \" CFL=%%E time=%%E dt=%%E vars_fluid=\\\"%s\\\" vars_emfield=\\\"NONE\\\"\\n\",\n"
     "          warp_nrec, %ld, WARP_ND, WARP_NS, %ld, %ld, %ld, %.8E, %.8E, %.8E,\n"
     "          (double)CURRENT_TIME, (double)CURRENT_TIMESTEP);\n"
     "  for (k = 0; k < warp_nrec; k++)\n"
-    "    fwrite(&warp_buf[k*WARP_RECLEN], sizeof(double), WARP_RECLEN, fp);\n"
+    "    fwrite(&warp_buf[k*WARP_RECLEN], sizeof(double), WARP_RECLEN, fp);\n",
+    vars_fluid_str, nf, windowis, windowie, iter, effiter_U, effiter_R, CFL);
+  else {
+    long l;
+    fprintf(udf,
+    "  /* The EMField section goes out only if FLUENT carries at least one of its\n"
+    "     variables; with none, vars_emfield=\"NONE\" and CFDWARP's zone read leaves\n"
+    "     its EMField alone, which is what a FLUENT run without them should do. */\n"
+    "  {\n"
+    "    int emf_on = 0;\n");
+    for (l = 0; l < numemf; l++)
+      if (XUDS[numvars + l] >= 0)
+        fprintf(udf, "    if (N_UDS > %ld) emf_on = 1;   /* %s */\n", XUDS[numvars + l], emfnames[l]);
+    fprintf(udf,
+    "    fprintf(fp, \"WARPINTFORMAT001 numnodes=%%d nf=%%d nd=%%d ns=%%d\"\n"
+    "                \" windowis=%%d windowie=%%d iter=%%d effiter_U=%%E effiter_R=%%E\"\n"
+    "                \" CFL=%%E time=%%E dt=%%E vars_fluid=\\\"%s\\\" vars_emfield=\\\"%%s\\\"\\n\",\n"
+    "            warp_nrec, %ld, WARP_ND, WARP_NS, %ld, %ld, %ld, %.8E, %.8E, %.8E,\n"
+    "            (double)CURRENT_TIME, (double)CURRENT_TIMESTEP, emf_on ? \"%s\" : \"NONE\");\n"
+    "    for (k = 0; k < warp_nrec; k++)\n"
+    "      fwrite(&warp_buf[k*WARP_RECLEN], sizeof(double), WARP_IEMF, fp);\n"
+    "    if (emf_on) {\n"
+    "      fprintf(fp, \"WARPINTFORMAT001 numnodes_emfield=%%d nfe=%%d nd=%%d Lc=%%E\"\n"
+    "                  \" effiter_U_emfield=%%E effiter_R_emfield=%%E\\n\",\n"
+    "              warp_nrec, (int)WARP_NFE, WARP_ND, WARP_LC, WARP_EFFU_EMF, WARP_EFFR_EMF);\n"
+    "      for (k = 0; k < warp_nrec; k++) {\n"
+    "        fwrite(&warp_buf[k*WARP_RECLEN + WARP_IEMF], sizeof(double), WARP_NEMF, fp);\n"
+    "        fwrite(&warp_buf[k*WARP_RECLEN + WARP_NUMVARS], sizeof(double), (WARP_ND+1)*WARP_ND, fp);\n"
+    "      }\n"
+    "    }\n"
+    "    if (!warp_stamped)\n"
+    "      WARP_PRINT(\"\\nwarp: EMField variables (%s) %%s\\n\", emf_on ?\n"
+    "                 \"sent from FLUENT's user-defined scalars\" :\n"
+    "                 \"not sent: FLUENT carries none of them, so CFDWARP keeps its own\");\n"
+    "  }\n",
+    vars_fluid_str, nf, windowis, windowie, iter, effiter_U, effiter_R, CFL, vars_emfield_str,
+    vars_emfield_str);
+  }
+  fprintf(udf,
     "  fclose(fp);\n"
     "#if WARP_USE_RENAME\n"
     "  /* rename() is atomic on the same filesystem, so CFDWARP never sees a file\n"
@@ -1738,7 +2686,7 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "    return;\n"
     "  }\n"
     "#endif\n"
-    "  WARP_PRINT(\"\\nwarp: wrote %%d faces to %%s\\n\", warp_nrec, finalname);\n"
+    "  WARP_PRINT(\"\\nwarp: wrote %%d cells to %%s\\n\", warp_nrec, finalname);\n"
     "  /* Once per FLUENT session, name the UDF that is running. A regenerated\n"
     "     file that FLUENT never compiled is otherwise indistinguishable here. */\n"
     "  if (!warp_stamped) {\n"
@@ -1749,106 +2697,124 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "    WARP_PRINT(\"warp:   an old UDF_fluent2warp.c, not the one you just generated.\\n\");\n"
     "  }\n"
     "}\n"
-    "\n", vars_fluid_str, nf, windowis, windowie, iter, effiter_U, effiter_R, CFL);
+    "\n");
 
   fprintf(udf,
     "/* The decision, kept in one place because the serial and the parallel sweep\n"
-    "   both reach it.  A sweep is publishable only if it refused nothing and\n"
-    "   collected something: an empty file is a valid CFDWARP interpolation file\n"
-    "   with numnodes=0, and the reader accepts it and changes not one node, which\n"
-    "   is the same silent nothing a stock unpatched binary produces. */\n"
+    "   both reach it.  A sweep is publishable only if it refused nothing, lost\n"
+    "   nothing to WARP_MAXFACES and collected something: an empty file is a valid\n"
+    "   CFDWARP interpolation file with numnodes=0, and the reader accepts it and\n"
+    "   changes not one node. */\n"
     "static int warp_publish(const char *finalname)\n"
     "{\n"
     "  if (warp_nbad > 0) {\n"
-    "    WARP_PRINT(\"\\nwarp: REFUSING to send exchange data: %%d of %%d faces are \"\n"
+    "    WARP_PRINT(\"\\nwarp: REFUSING to send exchange data: %%d of %%d cells are \"\n"
     "               \"unusable.\\n      first one: %%s\\n\",\n"
     "               warp_nbad, warp_nbad + warp_nrec, warp_why);\n"
-    "#if WARP_IP >= 0\n"
-    "    /* The two causes of a low interface pressure do not look alike, and this\n"
-    "       one line separates them without leaving FLUENT.  Exactly 0.0 on some or\n"
-    "       all faces is a boundary condition handing over its default, not a flow\n"
-    "       field that came out low: the commonest is a pressure-inlet whose\n"
-    "       Supersonic/Initial Gauge Pressure was left at 0 while the face went\n"
-    "       supersonic, in which case that field IS the static pressure FLUENT\n"
-    "       applies and F_P returns it. */\n"
-    "    WARP_PRINT(\"      lowest absolute P on the zone: %%E Pa; %%d of %%d faces \"\n"
-    "               \"are exactly 0.\\n\",\n"
-    "               warp_pmin_seen, warp_nzerop, warp_nbad + warp_nrec);\n"
-    "    if (warp_nzerop > 0)\n"
-    "      WARP_PRINT(\"      an exact 0 is a boundary condition default, not a \"\n"
-    "                 \"computed pressure. Check\\n      Supersonic/Initial Gauge \"\n"
-    "                 \"Pressure on the interface zone -- for a supersonic\\n\"\n"
-    "                 \"      face that field is the static pressure, and its \"\n"
-    "                 \"default is 0.\\n\");\n"
-    "#endif\n"
     "    return 0;\n"
     "  }\n"
-    "  if (warp_nrec == 0) {\n"
-    "    if (warp_why[0] == '\\0')\n"
-    "      sprintf(warp_why, \"the interface zone contributed no faces at all\");\n"
+    "  if (warp_nover > 0) {\n"
+    "    sprintf(warp_why, \"%%d first solved cells did not fit in WARP_MAXFACES = %%d; \"\n"
+    "            \"the -m file does not list the link cells of this mesh\",\n"
+    "            warp_nover, (int)WARP_MAXFACES);\n"
     "    WARP_PRINT(\"\\nwarp: REFUSING to send exchange data: %%s\\n\", warp_why);\n"
     "    return 0;\n"
     "  }\n"
-    "  if (warp_nclamp > 0) {\n"
-    "    /* Every sweep, not once. A run that clamped its way to a converged\n"
-    "       interface has to leave that in the transcript on every exchange, or the\n"
-    "       converged answer is indistinguishable from one nobody had to invent. */\n"
-    "    WARP_PRINT(\"\\nwarp: WARNING %%d of %%d faces were altered before being sent\"\n"
-    "               \" (WARP_CLAMP %%d, WARP_WCLAMP %%d).\\n      first one: %%s\\n\"\n"
-    "               \"      CFDWARP receives the substituted value as a \"\n"
-    "               \"measurement. This is not a fix.\\n\",\n"
-    "               warp_nclamp, warp_nrec, (int)WARP_CLAMP, (int)WARP_WCLAMP,\n"
-    "               warp_clamped);\n"
+    "  if (warp_nrec == 0) {\n"
+    "    sprintf(warp_why, \"no fluid cell shares a face with cell zone %%d. Is \"\n"
+    "            \"WARP_LINK_ZONE the ID of the link layer?\", (int)WARP_LINK_ZONE);\n"
+    "    WARP_PRINT(\"\\nwarp: REFUSING to send exchange data: %%s\\n\", warp_why);\n"
+    "    return 0;\n"
     "  }\n"
+    "  if (warp_nfloor > 0)\n"
+    "    WARP_PRINT(\"\\nwarp: %%d species fractions below %%.1E raised to it, over %%d cells.\\n\",\n"
+    "               warp_nfloor, (double)WARP_WFLOOR, warp_nrec);\n"
     "  warp_write_file(finalname);\n"
     "  return 1;\n"
     "}\n"
+    "\n");
+
+  fprintf(udf,
+    "/* Give every cell the support its own neighbourhood needs.\n"
     "\n"
-    "#if WARP_LOCALDX\n"
-    "/* Give every face the support its own neighbourhood needs.\n"
+    "   h is the distance to the SECOND nearest cell of the layer, not the nearest:\n"
+    "   on a stretched layer that is the wider of the two neighbouring gaps, the one\n"
+    "   a CFDWARP node sitting in the middle of it has to be reached across.  The\n"
+    "   nearest cell centre to any point of the layer then lies within h/2, so\n"
+    "   every CFDWARP node gets s <= 0.5 whatever the stretching.  dx1, dx2 [and\n"
+    "   dx3] all get h.\n"
     "\n"
-    "   CFDWARP weights this file's points with w = max(1e-16, max(3e-4 - 1e-5 s,\n"
-    "   1 - s)), s being the offset from the CFDWARP node measured in units of\n"
-    "   [dx1 dx2], and it only looks at points closer than\n"
-    "   sqrt(1.1 sum_dim (|dx1|+|dx2|)^2).  Both are set here, per face.\n"
+    "   Since t=2022 post 163 the layer need not be a plane.  h is measured in all\n"
+    "   directions (it used to leave x out, which assumed a layer at one x), and\n"
+    "   the directions of dx1, dx2 [, dx3] are those of the CFDWARP grid lines at\n"
+    "   the node of the -ii file nearest to the cell (warp_seed), not their average\n"
+    "   over the whole interface.  On a plane interface on a Cartesian CFDWARP grid\n"
+    "   both are what they were.\n"
     "\n"
-    "   h is the distance to the SECOND nearest face centre, not the nearest: on a\n"
-    "   stretched row of face centres that is the wider of the two neighbouring\n"
-    "   gaps, and the wider gap is the one a CFDWARP node sitting in the middle of\n"
-    "   it has to be reached across.  The nearest face centre to any point of the\n"
-    "   interface lies within h/2, so every CFDWARP node gets s <= 0.5 whatever the\n"
-    "   stretching, and the two faces bracketing it dominate: the next ones out sit\n"
-    "   at s >= 1.5, worth 3e-4 apiece against 0.5.\n"
-    "\n"
-    "   O(nrec^2), a few thousand operations once per exchange, nothing against one\n"
-    "   FLUENT time step, and it needs no sort -- which matters, because the records\n"
-    "   arrive in face-loop order and, in parallel, partition by partition. */\n"
+    "   O(nrec^2 + nrec*WARP_NSEED) once per exchange, nothing against one FLUENT\n"
+    "   iteration, and it needs no sort -- which matters, because the records\n"
+    "   arrive in cell-loop order and, in parallel, partition by partition. */\n"
     "static void warp_set_local_support(void)\n"
     "{\n"
-    "  int i, j, dim;\n"
-    "  double d2, d2a, d2b, h, hmin, hmax;\n"
+    "  int i, j, k, kbest, dim, ja, jb, nend;\n"
+    "  double d2, d2a, d2b, h, hmin, hmax, dk, dkbest, dfar;\n"
     "  double *ri;\n"
     "  double *rj;\n"
+    "  const double *u1, *u2;\n"
+    "#if WARP_ND > 2\n"
+    "  const double *u3;\n"
+    "#endif\n"
     "  if (warp_nrec < 3) return;   /* too few points to measure a spacing from */\n"
-    "  hmin = 0.0; hmax = 0.0;\n"
+    "  hmin = 0.0; hmax = 0.0; dfar = 0.0; nend = 0;\n"
     "  for (i = 0; i < warp_nrec; i++) {\n"
     "    ri = &warp_buf[i*WARP_RECLEN + WARP_NUMVARS];\n"
-    "    d2a = WARP_BIG; d2b = WARP_BIG;\n"
+    "    d2a = WARP_BIG; d2b = WARP_BIG; ja = -1; jb = -1;\n"
     "    for (j = 0; j < warp_nrec; j++) {\n"
     "      if (j == i) continue;\n"
     "      rj = &warp_buf[j*WARP_RECLEN + WARP_NUMVARS];\n"
     "      d2 = 0.0;\n"
     "      for (dim = 0; dim < WARP_ND; dim++) d2 += (ri[dim]-rj[dim])*(ri[dim]-rj[dim]);\n"
-    "      if (d2 < d2a) { d2b = d2a; d2a = d2; }\n"
-    "      else if (d2 < d2b) d2b = d2;\n"
+    "      if (d2 < d2a) { d2b = d2a; jb = ja; d2a = d2; ja = j; }\n"
+    "      else if (d2 < d2b) { d2b = d2; jb = j; }\n"
     "    }\n"
     "    if (!(d2b > 0.0) || d2b >= WARP_BIG) continue;  /* keep the constant pair */\n"
     "    h = sqrt(d2b);\n"
-    "    for (dim = 0; dim < WARP_ND; dim++) {\n"
-    "      warp_buf[i*WARP_RECLEN + WARP_NUMVARS + 1*WARP_ND + dim] = warp_dx1u[dim]*h;\n"
-    "      warp_buf[i*WARP_RECLEN + WARP_NUMVARS + 2*WARP_ND + dim] = warp_dx2u[dim]*h;\n"
+    "    /* The END of a row of cells (next to a wall, say): its two nearest\n"
+    "       neighbours lie on the same side, less than 60 degrees apart, and there\n"
+    "       is no gap beyond it to bridge.  The second nearest would reach past the\n"
+    "       nearest one, and the CFDWARP node on that neighbour would take a third\n"
+    "       of its value from this cell: use the nearest distance instead. */\n"
+    "    {\n"
+    "      double dot = 0.0;\n"
+    "      double *ra = &warp_buf[ja*WARP_RECLEN + WARP_NUMVARS];\n"
+    "      double *rb = &warp_buf[jb*WARP_RECLEN + WARP_NUMVARS];\n"
+    "      for (dim = 0; dim < WARP_ND; dim++) dot += (ra[dim]-ri[dim])*(rb[dim]-ri[dim]);\n"
+    "      if (dot > 0.5*sqrt(d2a*d2b) && d2a > 0.0) { h = sqrt(d2a); nend++; }\n"
+    "    }\n"
+    "    u1 = warp_dx1u; u2 = warp_dx2u;\n"
     "#if WARP_ND > 2\n"
-    "      warp_buf[i*WARP_RECLEN + WARP_NUMVARS + 3*WARP_ND + dim] = warp_dx3u[dim]*h;\n"
+    "    u3 = warp_dx3u;\n"
+    "#endif\n"
+    "    if (WARP_NSEED > 0) {\n"
+    "      kbest = 0; dkbest = WARP_BIG;\n"
+    "      for (k = 0; k < WARP_NSEED; k++) {\n"
+    "        dk = 0.0;\n"
+    "        for (dim = 0; dim < WARP_ND; dim++)\n"
+    "          dk += (ri[dim]-warp_seed[k*WARP_SEEDLEN+dim])*(ri[dim]-warp_seed[k*WARP_SEEDLEN+dim]);\n"
+    "        if (dk < dkbest) { dkbest = dk; kbest = k; }\n"
+    "      }\n"
+    "      u1 = &warp_seed[kbest*WARP_SEEDLEN + 1*WARP_ND];\n"
+    "      u2 = &warp_seed[kbest*WARP_SEEDLEN + 2*WARP_ND];\n"
+    "#if WARP_ND > 2\n"
+    "      u3 = &warp_seed[kbest*WARP_SEEDLEN + 3*WARP_ND];\n"
+    "#endif\n"
+    "      if (sqrt(dkbest)/h > dfar) dfar = sqrt(dkbest)/h;\n"
+    "    }\n"
+    "    for (dim = 0; dim < WARP_ND; dim++) {\n"
+    "      warp_buf[i*WARP_RECLEN + WARP_NUMVARS + 1*WARP_ND + dim] = u1[dim]*h;\n"
+    "      warp_buf[i*WARP_RECLEN + WARP_NUMVARS + 2*WARP_ND + dim] = u2[dim]*h;\n"
+    "#if WARP_ND > 2\n"
+    "      warp_buf[i*WARP_RECLEN + WARP_NUMVARS + 3*WARP_ND + dim] = u3[dim]*h;\n"
     "#endif\n"
     "    }\n"
     "    if (hmax == 0.0) { hmin = h; hmax = h; }\n"
@@ -1857,109 +2823,90 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "  }\n"
     "  if (!warp_dx_reported && hmax > 0.0) {\n"
     "    warp_dx_reported = 1;\n"
-    "    WARP_PRINT(\"warp: per-face support, local spacing %%.4E to %%.4E m over %%d\"\n"
-    "               \" faces; the single WARP_DX pair was %%.4E m everywhere.\\n\",\n"
-    "               hmin, hmax, warp_nrec,\n"
-    "               WARP_DX2MAG);\n"
+    "    WARP_PRINT(\"warp: %%d first solved cells next to link zone %%d (sharing a face or a\"\n"
+    "               \" vertex with it), %%d of them row ends; spacing %%.4E to %%.4E m.\\n\",\n"
+    "               warp_nrec, (int)WARP_LINK_ZONE, nend, hmin, hmax);\n"
+    "    if (WARP_NSEED > 0)\n"
+    "      WARP_PRINT(\"warp: support directions from the nearest of %%d CFDWARP nodes, at most\"\n"
+    "                 \" %%.2f local spacings away.\\n\", (int)WARP_NSEED, dfar);\n"
+    "    if (dfar > 3.0)\n"
+    "      WARP_PRINT(\"warp: WARNING a first solved cell lies %%.1f spacings from every node of\\n\"\n"
+    "                 \"      the -ii file: write the seed and w2f.int over a zone that covers\\n\"\n"
+    "                 \"      the whole link layer.\\n\", dfar);\n"
     "  }\n"
     "}\n"
-    "#endif\n"
+    "\n");
+
+  if (RN_N == 0) {
+  fprintf(udf,
+    "/* Sweep the first solved cells into warp_buf and publish them under\n"
+    "   finalname.  Returns 2 if THIS rank wrote the file, 1 if the call succeeded\n"
+    "   but this rank had nothing to publish, 0 if the sweep produced nothing\n"
+    "   CFDWARP could use -- in which case warp_why says what was wrong and NOTHING\n"
+    "   is published.\n"
     "\n"
-    "/* Sweep the interface zone into warp_buf and publish it under finalname.\n"
-    "   Returns 2 if THIS rank wrote the file, 1 if the call succeeded but this rank\n"
-    "   had nothing to publish, 0 if the sweep produced nothing CFDWARP could use --\n"
-    "   in which case warp_why says what was wrong and NOTHING is published, because\n"
-    "   a bad payload costs far more to diagnose from the CFDWARP end than a missing\n"
-    "   one does.\n"
-    "\n"
-    "   The 2-versus-1 distinction is not cosmetic: it is what keeps the stamp behind\n"
-    "   the payload.  In a parallel FLUENT -- which is any -t, including -t1 -- the\n"
-    "   HOST also runs DEFINE_EXECUTE_AT_END, its half of this function is compiled\n"
-    "   out by the #if RP_NODE below, so it writes nothing and falls through to the\n"
-    "   final return.  When that return was a plain 1 the host went straight on to\n"
-    "   warp_stamp() and could publish the .ready stamp before node-0 had written the\n"
-    "   payload; CFDWARP then failed the exchange with \"could not be staged as\n"
-    "   f2w.int: No such file or directory\".  Only the rank that returns 2 stamps. */\n"
+    "   The 2-versus-1 distinction is what keeps the stamp behind the payload.  In\n"
+    "   a parallel FLUENT -- which is any -t, including -t1 -- the HOST also runs\n"
+    "   DEFINE_EXECUTE_AT_END, its half of this function is compiled out by the\n"
+    "   #if RP_NODE below, so it writes nothing.  Only the rank that returns 2\n"
+    "   stamps. */\n"
     "static int warp_collect_and_write(const char *finalname)\n"
     "{\n"
     "  Domain *d;\n"
     "  Thread *t;\n"
-    "  face_t f;\n"
+    "  cell_t c;\n"
     "\n"
     "  warp_Pop = RP_Get_Real(\"operating-pressure\");\n"
     "  d = Get_Domain(1);\n"
-    "  t = Lookup_Thread(d, WARP_ZONE_ID);\n"
     "  warp_nrec  = 0;\n"
     "  warp_nbad  = 0;\n"
+    "  warp_nover = 0;\n"
     "  warp_nwarn = 0;\n"
-    "  warp_nclamp = 0;\n"
-    "  warp_nzerop = 0;\n"
-    "  warp_pmin_seen = 0.0;\n"
+    "  warp_nfloor = 0;\n"
     "  strcpy(warp_why, \"\");\n"
-    "  strcpy(warp_clamped, \"\");\n"
     "\n"
     "#if !PARALLEL\n"
-    "  /* serial: host and node are the same process, no message passing at all.\n"
-    "     Note that a UDF whose face loop sits inside #if RP_NODE collects nothing\n"
-    "     in serial and writes an empty file. */\n"
-    "  if (NNULLP(t)) {\n"
-    "    begin_f_loop(f, t) {\n"
-    "      if (warp_nrec < WARP_MAXFACES) {\n"
-    "        if (warp_fill_record(&warp_buf[warp_nrec*WARP_RECLEN], f, t)) warp_nrec++;\n"
-    "        else warp_nbad++;\n"
-    "      }\n"
-    "    } end_f_loop(f, t)\n"
-    "  } else {\n"
-    "    sprintf(warp_why,\n"
-    "            \"Lookup_Thread() found no zone with ID %%d. Set WARP_ZONE_ID to the \"\n"
-    "            \"FLUENT zone ID of the interface\", (int)WARP_ZONE_ID);\n"
-    "  }\n"
-    "#if WARP_LOCALDX\n"
+    "  /* serial: host and node are the same process, no message passing at all */\n"
+    "  warp_mark_link_nodes(d);\n");
+  fprintf(udf, SWEEP_CELLS, "begin_c_loop", "end_c_loop");
+  fprintf(udf,
     "  warp_set_local_support();\n"
-    "#endif\n"
     "  return warp_publish(finalname) ? 2 : 0;   /* 2 = this rank published */\n"
     "#else\n"
     "  /* parallel: every node fills its own part, node-0 collects it (only node-0\n"
-    "     may talk to the host), and node-0 writes the file. Writing from the node\n"
-    "     rather than the host keeps the data off the host entirely. */\n"
+    "     may talk to the host), and node-0 writes the file. */\n"
     "#if RP_NODE\n"
     "  {\n"
     "    int i, n[4];\n"
-    "    if (NNULLP(t)) {\n"
-    "      begin_f_loop(f, t) {\n"
-    "        if (PRINCIPAL_FACE_P(f, t) && warp_nrec < WARP_MAXFACES) {\n"
-    "          if (warp_fill_record(&warp_buf[warp_nrec*WARP_RECLEN], f, t)) warp_nrec++;\n"
-    "          else warp_nbad++;\n"
-    "        }\n"
-    "      } end_f_loop(f, t)\n"
-    "    }\n"
+    "    warp_mark_link_nodes(d);\n");
+  fprintf(udf, SWEEP_CELLS, "begin_c_loop_int", "end_c_loop_int");
+  fprintf(udf,
     "    if (I_AM_NODE_ZERO_P) {\n"
     "      compute_node_loop_not_zero(i) {\n"
-    "        /* good records, refused ones, floored ones, exact zeros -- in that\n"
-    "           order.  A node that refused every face must not look like a node\n"
-    "           that simply holds no part of the interface, and a node that floored\n"
-    "           every face must not look like one that had nothing to floor.\n"
-    "           warp_pmin_seen is NOT reduced: it stays node-0's own minimum, so in\n"
-    "           a parallel run read the count of exact zeros, which is reduced, and\n"
-    "           treat the printed minimum as a lower bound from one partition. */\n"
+    "        /* good records, refused ones, records that did not fit, floored\n"
+    "           fractions -- in that order.  A node that refused every cell must\n"
+    "           not look like a node that simply holds no part of the layer. */\n"
     "        PRF_CRECV_INT(i, n, 4, i);\n"
     "        warp_nbad += n[1];\n"
-    "        warp_nclamp += n[2];\n"
-    "        warp_nzerop += n[3];\n"
+    "        warp_nover += n[2];\n"
+    "        warp_nfloor += n[3];\n"
     "        if (n[0] > 0 && warp_nrec + n[0] <= WARP_MAXFACES) {\n"
     "          PRF_CRECV_REAL(i, &warp_buf[warp_nrec*WARP_RECLEN], n[0]*WARP_RECLEN, i);\n"
     "          warp_nrec += n[0];\n"
+    "        } else if (n[0] > 0) {\n"
+    "          /* still has to be received, or the next exchange reads it */\n"
+    "          static double warp_sink[WARP_MAXFACES * WARP_RECLEN];\n"
+    "          PRF_CRECV_REAL(i, warp_sink, n[0]*WARP_RECLEN, i);\n"
+    "          warp_nover += n[0];\n"
     "        }\n"
     "      }\n"
-    "#if WARP_LOCALDX\n"
     "      warp_set_local_support();\n"
-    "#endif\n"
     "      return warp_publish(finalname) ? 2 : 0;   /* 2 = this rank published */\n"
     "    } else {\n"
     "      n[0] = warp_nrec;\n"
     "      n[1] = warp_nbad;\n"
-    "      n[2] = warp_nclamp;\n"
-    "      n[3] = warp_nzerop;\n"
+    "      n[2] = warp_nover;\n"
+    "      n[3] = warp_nfloor;\n"
     "      PRF_CSEND_INT(node_zero, n, 4, myid);\n"
     "      if (n[0] > 0) PRF_CSEND_REAL(node_zero, warp_buf, n[0]*WARP_RECLEN, myid);\n"
     "    }\n"
@@ -1970,6 +2917,212 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "#endif\n"
     "}\n"
     "\n");
+  } else {
+  fputs(
+    "/* -ri: for every read node, the fluid cell (not the link zone) that holds it;\n"
+    "   failing that, the one whose centroid is nearest.  Each rank looks at its\n"
+    "   interior cells; node-0 keeps, node by node, the best cell over all ranks. */\n"
+    "#if PARALLEL\n"
+    "#define WARP_RLOOP     begin_c_loop_int\n"
+    "#define WARP_RLOOP_END end_c_loop_int\n"
+    "#else\n"
+    "#define WARP_RLOOP     begin_c_loop\n"
+    "#define WARP_RLOOP_END end_c_loop\n"
+    "#endif\n"
+    "static int    warp_rin[WARP_NREAD];    /* 1 inside, 0 nearest centroid, -1 none */\n"
+    "static int    warp_rok[WARP_NREAD];    /* the record passed warp_fill_record    */\n"
+    "static double warp_rd2[WARP_NREAD];    /* centroid to node, squared             */\n"
+    "static int    warp_rsaid = 0;\n"
+    "\n"
+    "#if !PARALLEL || RP_NODE\n"
+    "static int warp_cell_holds(cell_t c, Thread *t, const double *x)\n"
+    "{\n"
+    "  int n, dim;\n"
+    "  face_t f;\n"
+    "  Thread *tf;\n"
+    "  real A[ND_ND], xf[ND_ND], xc[ND_ND];\n"
+    "  double s, an, lc, sgn;\n"
+    "  C_CENTROID(xc, c, t);\n"
+    "  c_face_loop(c, t, n) {\n"
+    "    f  = C_FACE(c, t, n);\n"
+    "    tf = C_FACE_THREAD(c, t, n);\n"
+    "    F_AREA(A, f, tf);\n"
+    "    F_CENTROID(xf, f, tf);\n"
+    "    sgn = (F_C0(f, tf) == c && THREAD_T0(tf) == t) ? 1.0 : -1.0;\n"
+    "    s = 0.0; an = 0.0; lc = 0.0;\n"
+    "    for (dim = 0; dim < WARP_ND; dim++) {\n"
+    "      s  += sgn*(double)A[dim]*(x[dim] - (double)xf[dim]);\n"
+    "      an += (double)A[dim]*(double)A[dim];\n"
+    "      lc += ((double)xf[dim] - (double)xc[dim])*((double)xf[dim] - (double)xc[dim]);\n"
+    "    }\n"
+    "    if (an > 0.0 && s/sqrt(an) > 1.0e-7*sqrt(lc)) return 0;\n"
+    "  }\n"
+    "  return 1;\n"
+    "}\n"
+    "\n"
+    "static void warp_sweep_readnodes(Domain *d)\n"
+    "{\n"
+    "  Thread *t;\n"
+    "  cell_t c;\n"
+    "  int k, dim, in;\n"
+    "  real xc[ND_ND];\n"
+    "  double d2;\n"
+    "  static cell_t  bc[WARP_NREAD];\n"
+    "  static Thread *bt[WARP_NREAD];\n"
+    "  for (k = 0; k < WARP_NREAD; k++) { warp_rin[k] = -1; warp_rd2[k] = WARP_BIG; warp_rok[k] = 0; }\n"
+    "  thread_loop_c(t, d) {\n"
+    "    if (!FLUID_THREAD_P(t) || THREAD_ID(t) == WARP_LINK_ZONE) continue;\n"
+    "    WARP_RLOOP(c, t) {\n"
+    "      C_CENTROID(xc, c, t);\n"
+    "      for (dim = 0; dim < WARP_ND; dim++)\n"
+    "        if ((double)xc[dim] < warp_rbox[dim] - WARP_RPAD || (double)xc[dim] > warp_rbox[WARP_ND+dim] + WARP_RPAD) break;\n"
+    "      if (dim == WARP_ND) {\n"
+    "        for (k = 0; k < WARP_NREAD; k++) {\n"
+    "          d2 = 0.0;\n"
+    "          for (dim = 0; dim < WARP_ND; dim++)\n"
+    "            d2 += ((double)xc[dim] - warp_rnode[k*WARP_ND+dim])*((double)xc[dim] - warp_rnode[k*WARP_ND+dim]);\n"
+    "          if (d2 > WARP_RPAD*WARP_RPAD) continue;\n"
+    "          in = warp_cell_holds(c, t, &warp_rnode[k*WARP_ND]);\n"
+    "          if (in > warp_rin[k] || (in == warp_rin[k] && d2 < warp_rd2[k])) {\n"
+    "            warp_rin[k] = in; warp_rd2[k] = d2; bc[k] = c; bt[k] = t;\n"
+    "          }\n"
+    "        }\n"
+    "      }\n"
+    "    } WARP_RLOOP_END(c, t)\n"
+    "  }\n"
+    "  for (k = 0; k < WARP_NREAD; k++) {\n"
+    "    if (warp_rin[k] < 0) continue;\n"
+    "    warp_xr = &warp_rnode[k*WARP_ND];\n"
+    "    warp_rok[k] = warp_fill_record(&warp_buf[k*WARP_RECLEN], bc[k], bt[k]);\n"
+    "    warp_xr = NULL;\n"
+    "  }\n"
+    "}\n"
+    "#endif\n"
+    "\n"
+    "/* -ri: each record sits ON its read node, so its support only has to keep the\n"
+    "   neighbours out: dx1, dx2 [, dx3] keep the directions warp_set_local_support\n"
+    "   gave them and get length 0.9 times the distance to the nearest other record.\n"
+    "   CFDWARP then gives its own record w = 1 and every other one the 3e-4 floor. */\n"
+    "static void warp_shrink_support(void)\n"
+    "{\n"
+    "  int i, j, dim, m;\n"
+    "  double d2, d2a, h, len, hmin, hmax;\n"
+    "  double *ri, *rj;\n"
+    "  hmin = WARP_BIG; hmax = 0.0;\n"
+    "  for (i = 0; i < warp_nrec; i++) {\n"
+    "    ri = &warp_buf[i*WARP_RECLEN + WARP_NUMVARS];\n"
+    "    d2a = WARP_BIG;\n"
+    "    for (j = 0; j < warp_nrec; j++) {\n"
+    "      if (j == i) continue;\n"
+    "      rj = &warp_buf[j*WARP_RECLEN + WARP_NUMVARS];\n"
+    "      d2 = 0.0;\n"
+    "      for (dim = 0; dim < WARP_ND; dim++) d2 += (ri[dim]-rj[dim])*(ri[dim]-rj[dim]);\n"
+    "      if (d2 < d2a) d2a = d2;\n"
+    "    }\n"
+    "    if (!(d2a > 0.0) || d2a >= WARP_BIG) continue;\n"
+    "    h = 0.9*sqrt(d2a);\n"
+    "    for (m = 1; m <= WARP_ND; m++) {\n"
+    "      len = 0.0;\n"
+    "      for (dim = 0; dim < WARP_ND; dim++) len += ri[m*WARP_ND+dim]*ri[m*WARP_ND+dim];\n"
+    "      len = sqrt(len);\n"
+    "      if (len > 0.0) for (dim = 0; dim < WARP_ND; dim++) ri[m*WARP_ND+dim] *= h/len;\n"
+    "    }\n"
+    "    if (h < hmin) hmin = h;\n"
+    "    if (h > hmax) hmax = h;\n"
+    "  }\n"
+    "  if (warp_rsaid == 1) {\n"
+    "    warp_rsaid = 2;\n"
+    "    WARP_PRINT(\"warp: exact read: supports 0.9 x nearest record, %.4E to %.4E m.\\n\", hmin, hmax);\n"
+    "  }\n"
+    "}\n"
+    "\n"
+    "/* Sweep the read nodes into warp_buf (record k = read node k) and publish them\n"
+    "   under finalname.  Returns 2 if THIS rank wrote the file, 1 if the call\n"
+    "   succeeded but this rank had nothing to publish, 0 if nothing usable came\n"
+    "   out -- then warp_why says why and NOTHING is published. */\n"
+    "static int warp_collect_and_write(const char *finalname)\n"
+    "{\n"
+    "  Domain *d;\n"
+    "  int k, nin, nmiss;\n"
+    "  double dfar;\n"
+    "#if PARALLEL && RP_NODE\n"
+    "  int i, n[2];\n"
+    "  static int    rin[WARP_NREAD], rok[WARP_NREAD];\n"
+    "  static double rd2[WARP_NREAD];\n"
+    "  static double rbuf[WARP_NREAD * WARP_RECLEN];\n"
+    "#endif\n"
+    "\n"
+    "  warp_Pop = RP_Get_Real(\"operating-pressure\");\n"
+    "  d = Get_Domain(1);\n"
+    "  warp_nrec  = 0;\n"
+    "  warp_nbad  = 0;\n"
+    "  warp_nover = 0;\n"
+    "  warp_nwarn = 0;\n"
+    "  warp_nfloor = 0;\n"
+    "  warp_nsing = 0;\n"
+    "  strcpy(warp_why, \"\");\n"
+    "  k = 0; nin = 0; nmiss = 0; dfar = 0.0;\n"
+    "#if !PARALLEL || RP_NODE\n"
+    "  warp_sweep_readnodes(d);\n"
+    "#endif\n"
+    "#if PARALLEL && RP_NODE\n"
+    "  if (!I_AM_NODE_ZERO_P) {\n"
+    "    n[0] = warp_nfloor; n[1] = warp_nsing;\n"
+    "    PRF_CSEND_INT(node_zero, n, 2, myid);\n"
+    "    PRF_CSEND_INT(node_zero, warp_rin, WARP_NREAD, myid);\n"
+    "    PRF_CSEND_INT(node_zero, warp_rok, WARP_NREAD, myid);\n"
+    "    PRF_CSEND_REAL(node_zero, warp_rd2, WARP_NREAD, myid);\n"
+    "    PRF_CSEND_REAL(node_zero, warp_buf, WARP_NREAD*WARP_RECLEN, myid);\n"
+    "    return 1;\n"
+    "  }\n"
+    "  compute_node_loop_not_zero(i) {\n"
+    "    PRF_CRECV_INT(i, n, 2, i);\n"
+    "    PRF_CRECV_INT(i, rin, WARP_NREAD, i);\n"
+    "    PRF_CRECV_INT(i, rok, WARP_NREAD, i);\n"
+    "    PRF_CRECV_REAL(i, rd2, WARP_NREAD, i);\n"
+    "    PRF_CRECV_REAL(i, rbuf, WARP_NREAD*WARP_RECLEN, i);\n"
+    "    warp_nfloor += n[0];\n"
+    "    warp_nsing  += n[1];\n"
+    "    for (k = 0; k < WARP_NREAD; k++) {\n"
+    "      if (rin[k] > warp_rin[k] || (rin[k] == warp_rin[k] && rin[k] >= 0 && rd2[k] < warp_rd2[k])) {\n"
+    "        int m;\n"
+    "        warp_rin[k] = rin[k]; warp_rok[k] = rok[k]; warp_rd2[k] = rd2[k];\n"
+    "        for (m = 0; m < WARP_RECLEN; m++) warp_buf[k*WARP_RECLEN + m] = rbuf[k*WARP_RECLEN + m];\n"
+    "      }\n"
+    "    }\n"
+    "  }\n"
+    "#endif\n"
+    "#if PARALLEL && !RP_NODE\n"
+    "  return 1;   /* the host: nothing published, and NOT 2, so it does not stamp */\n"
+    "#else\n"
+    "  for (k = 0; k < WARP_NREAD; k++) {\n"
+    "    if (warp_rin[k] < 0) { nmiss++; continue; }\n"
+    "    if (warp_rin[k] == 1) nin++;\n"
+    "    else if (sqrt(warp_rd2[k]) > dfar) dfar = sqrt(warp_rd2[k]);\n"
+    "    if (!warp_rok[k]) warp_nbad++;\n"
+    "  }\n"
+    "  if (nmiss > 0) {\n"
+    "    sprintf(warp_why, \"%d of the %d CFDWARP read nodes of -ri have no FLUENT fluid cell within \"\n"
+    "            \"%E m: is the -ri file the read line, and does FLUENT's fluid zone cover it?\",\n"
+    "            nmiss, (int)WARP_NREAD, (double)WARP_RPAD);\n"
+    "    WARP_PRINT(\"\\nwarp: REFUSING to send exchange data: %s\\n\", warp_why);\n"
+    "    return 0;\n"
+    "  }\n"
+    "  warp_nrec = WARP_NREAD;\n"
+    "  if (!warp_rsaid) {\n"
+    "    warp_rsaid = 1;\n"
+    "    WARP_PRINT(\"\\nwarp: exact read: %d CFDWARP read nodes, %d inside a FLUENT fluid cell, %d given the\"\n"
+    "               \" nearest cell (centroid at most %.3E m away); %d gradient fits fell back to the cell value.\\n\",\n"
+    "               (int)WARP_NREAD, nin, (int)WARP_NREAD - nin, dfar, warp_nsing);\n"
+    "  }\n"
+    "  warp_set_local_support();\n"
+    "  warp_shrink_support();\n"
+    "  return warp_publish(finalname) ? 2 : 0;   /* 2 = this rank published */\n"
+    "#endif\n"
+    "}\n"
+    "\n"
+    "\n", udf);
+  }
 
   fprintf(udf,
     "/* ---------------- rendezvous with the CFDWARP run ------------------------\n"
@@ -1992,8 +3145,8 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "       xchg/f2w.<n>.ready  stamp, written here\n"
     "       xchg/STOP           either side may create it; both then leave\n"
     "       xchg/ERROR          this side found data it will not send; the text in\n"
-    "                           it says what, and exchange.sh fails on it at once\n"
-    "                           instead of waiting out COUPLE_TIMEOUT\n"
+    "                           it says what, and warp2fluent -exchange fails on it\n"
+    "                           at once instead of waiting out its timeout\n"
     "\n"
     "   Nothing here refers to a symbol of UDF.c.  Reloading the profiles CFDWARP\n"
     "   sends is UDF.c's own warp_reload_at_end, watching the same stamps, because\n"
@@ -2032,8 +3185,8 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "\n"
     "#if WARP_COUPLED\n"
     "/* Write the refusal where the CFDWARP side can see it, then stop taking part.\n"
-    "   Leaving no answer at all would work too -- exchange.sh times out -- but that\n"
-    "   costs COUPLE_TIMEOUT seconds and says nothing about why.  A plain static\n"
+    "   Leaving no answer at all would work too -- warp2fluent -exchange times out --\n"
+    "   but that costs its whole timeout and says nothing about why.  A plain static\n"
     "   function, not a DEFINE_, so an #if around it is harmless. */\n"
     "static void warp_error(const char *why)\n"
     "{\n"
@@ -2095,8 +3248,8 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "  if (!warp_said) {\n"
     "    warp_said = 1;\n"
     "    WARP_PRINT(\"warp: warp_exchange is inactive, WARP_COUPLED is 0.\\n\");\n"
-    "    WARP_PRINT(\"      Select write_cfdwarp_interpolation_file instead, or set\\n\");\n"
-    "    WARP_PRINT(\"      WARP_COUPLED to 1 and rebuild for a coupled run.\\n\");\n"
+    "    WARP_PRINT(\"      Select write_cfdwarp_interpolation_file instead, or\\n\");\n"
+    "    WARP_PRINT(\"      set WARP_COUPLED 1 here and in UDF.c for a coupled run.\\n\");\n"
     "  }\n"
     "#else\n"
     "  char path[512];\n"
@@ -2153,7 +3306,7 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
     "\n"
     "#else\n"
     "  if (!warp_have) {\n"
-    "    /* Waiting for CFDWARP.  Its exchange.sh has already run warp2fluent on\n"
+    "    /* Waiting for CFDWARP.  warp2fluent -exchange has already converted\n"
     "       w2f.<n>.int, so the interpolated profile file that the DEFINE_PROFILEs\n"
     "       in UDF.c read is on disk by the time this stamp appears; UDF.c's own\n"
     "       warp_reload_at_end picks it up on this same iteration. */\n"
@@ -2225,6 +3378,113 @@ static void write_fluent2warp_udf_file(const char *udf_filename, const char *var
 }
 
 
+/* -ri: the positions of the records of a CFDWARP interpolation file (fluid section) */
+static double *read_int_positions(const char *fn, long nd_expect, long *n_out) {
+  FILE *fp;
+  char *hdr, *at, *q;
+  long nn=0, nd=0, nv=0, rec, l, dim;
+  double *buf, *x;
+  int inword=0;
+  fp=fopen(fn,"rb");
+  if (fp==NULL) { fprintf(stderr,"\n-ri: cannot open %s\n\n",fn); exit(EXIT_FAILURE); }
+  hdr=(char *)malloc(65536);
+  if (fgets(hdr,65536,fp)==NULL || strncmp(hdr,"WARPINTFORMAT001",16)!=0) {
+    fprintf(stderr,"\n-ri: %s is not a CFDWARP interpolation file (WARPINTFORMAT001)\n\n",fn); exit(EXIT_FAILURE);
+  }
+  at=strstr(hdr," numnodes="); if (at) nn=atol(at+10);
+  at=strstr(hdr," nd=");       if (at) nd=atol(at+4);
+  at=strstr(hdr,"vars_fluid=\"");
+  if (at==NULL || nn<=0 || nd!=nd_expect) {
+    fprintf(stderr,"\n-ri: %s: numnodes=%ld nd=%ld (want nd=%ld) or no vars_fluid\n\n",fn,nn,nd,nd_expect);
+    exit(EXIT_FAILURE);
+  }
+  for (q=at+12; *q!='\0' && *q!='"'; q++) {
+    if (*q!=' ' && !inword) { nv++; inword=1; }
+    if (*q==' ') inword=0;
+  }
+  rec=nv+(nd+1)*nd;
+  buf=(double *)malloc(sizeof(double)*rec*nn);
+  if ((long)fread(buf,sizeof(double),rec*nn,fp)!=rec*nn) {
+    fprintf(stderr,"\n-ri: %s is short: want %ld records of %ld doubles\n\n",fn,nn,rec); exit(EXIT_FAILURE);
+  }
+  fclose(fp);
+  x=(double *)malloc(sizeof(double)*nn*nd);
+  for (l=0; l<nn; l++) for (dim=0; dim<nd; dim++) x[l*nd+dim]=buf[l*rec+nv+dim];
+  free(buf); free(hdr);
+  *n_out=nn;
+  return x;
+}
+
+/* -relax: f2w.int = prev + RELAX (new - prev) over the fluid variables, positions and
+   supports kept; prev is the file staged at the previous exchange, kept as f2w_prev.int.
+   The EMField section, if any, is passed on as FLUENT sent it. */
+#define XPREV "f2w_prev.int"
+static int relax_load(const char *fn, char **raw, long *size, long *hlen, long *nn, long *nv, long *nd) {
+  FILE *fp; char *nl, *at, *q; int inword=0;
+  fp=fopen(fn,"rb"); if (fp==NULL) return 0;
+  fseek(fp,0,SEEK_END); *size=ftell(fp); fseek(fp,0,SEEK_SET);
+  *raw=(char *)malloc(*size+1);
+  if ((long)fread(*raw,1,*size,fp)!=*size) { fclose(fp); free(*raw); return 0; }
+  fclose(fp); (*raw)[*size]='\0';
+  nl=memchr(*raw,'\n',*size); if (nl==NULL) { free(*raw); return 0; }
+  *hlen=(nl-*raw)+1;
+  *nn=0; *nd=0; *nv=0;
+  { char save=*nl; *nl='\0';
+    at=strstr(*raw," numnodes="); if (at) *nn=atol(at+10);
+    at=strstr(*raw," nd=");       if (at) *nd=atol(at+4);
+    at=strstr(*raw,"vars_fluid=\"");
+    if (at) for (q=at+12; *q!='\0' && *q!='"'; q++) {
+      if (*q!=' ' && !inword) { (*nv)++; inword=1; }
+      if (*q==' ') inword=0;
+    }
+    *nl=save; }
+  if (*nn<=0 || *nd<=0 || *nv<=0 || *hlen+(*nn)*((*nv)+((*nd)+1)*(*nd))*8>*size) { free(*raw); return 0; }
+  return 1;
+}
+static void relax_staged(void) {
+  char *a=NULL, *b=NULL, tmp[64];
+  long sa, sb, ha, hb, nna, nnb, nva, nvb, nda, ndb, rec, k, v, d;
+  double *pa, *pb;
+  int same=0;
+  FILE *fp;
+  if (!relax_load(XSTAGED,&a,&sa,&ha,&nna,&nva,&nda)) {
+    fprintf(stdout,"RELAX: could not parse %s, left as is\n",XSTAGED); return;
+  }
+  rec=nva+(nda+1)*nda;
+  if (relax_load(XPREV,&b,&sb,&hb,&nnb,&nvb,&ndb)) {
+    if (nnb==nna && nvb==nva && ndb==nda) {
+      double xa, xb;
+      same=1;
+      for (k=0; k<nna && same; k++) for (d=0; d<nda; d++) {
+        memcpy(&xa,a+ha+8*(k*rec+nva+d),8); memcpy(&xb,b+hb+8*(k*rec+nva+d),8);
+        if (fabs(xa-xb)>1e-12) { same=0; break; }
+      }
+    }
+    if (same) {
+      for (k=0; k<nna; k++) for (v=0; v<nva; v++) {
+        pa=(double *)(a+ha+8*(k*rec+v)); pb=(double *)(b+hb+8*(k*rec+v));
+        { double va, vb; memcpy(&va,pa,8); memcpy(&vb,pb,8); va=vb+RELAX*(va-vb); memcpy(pa,&va,8); }
+      }
+      snprintf(tmp,sizeof(tmp),"%s.relaxtmp",XSTAGED);
+      fp=fopen(tmp,"wb");
+      if (fp==NULL || (long)fwrite(a,1,sa,fp)!=sa || fclose(fp)!=0 || rename(tmp,XSTAGED)!=0) {
+        fprintf(stderr,"\nwarp2fluent -exchange -relax: could not rewrite %s\n",XSTAGED);
+        free(a); free(b); return;
+      }
+      fprintf(stdout,"RELAX: f2w.int = prev + %.3f (new - prev), %ld records\n",RELAX,nna);
+    } else
+      fprintf(stdout,"RELAX: records differ from %s, f2w.int left as FLUENT sent it\n",XPREV);
+    free(b);
+  } else
+    fprintf(stdout,"RELAX: no %s yet (first exchange), f2w.int left as FLUENT sent it\n",XPREV);
+  snprintf(tmp,sizeof(tmp),"%s.tmp",XPREV);
+  fp=fopen(tmp,"wb");
+  if (fp==NULL || (long)fwrite(a,1,sa,fp)!=sa || fclose(fp)!=0 || rename(tmp,XPREV)!=0)
+    fprintf(stderr,"\nwarp2fluent -exchange -relax: could not write %s\n",XPREV);
+  free(a);
+}
+
+
 int main(int argc, char **argv) {
   FILE *datafile, *meshdata, *fluent_output;
   bool VALIDOPTIONS = TRUE, IS_3D = FALSE, ISREAD_EMFIELD = TRUE;
@@ -2247,12 +3507,6 @@ int main(int argc, char **argv) {
   char **allvarnames, **allcnames;
   long numvars_all,numoutside,l_nearest;
   double dist2,dist2min,dist2worst;
-  /* -clamp / -pfloor / -tfloor. pfloor_cl and tfloor_cl stay 0 when the flag was
-     not given, which is the signal to fall back to the minimum of the CFDWARP
-     interpolation file computed after the interpolation loop below. */
-  int CLAMP=0;
-  double pfloor_cl=0.0, tfloor_cl=0.0, pfloor_use, tfloor_use, pmean_file;
-  long iPfile,iTfile;
   numfaces=0;
   /* numnodes_emfield is only set by the EMField pass of the interpolation file;
      without this it stays uninitialized when the CFDWARP build has no EMField
@@ -2263,63 +3517,76 @@ int main(int argc, char **argv) {
   input =(char *)malloc(400*sizeof(char));
   mesh =(char *)malloc(400*sizeof(char));
   output =(char *)malloc(400*sizeof(char));
+  strcpy(output,XOUTPUT);
 
-  /* -exchange is read before the required-flag check because it supplies
-     defaults for all three of them: in a control-file call the payload, the
-     interface mesh and the profile file always have the same names, and a
-     Cycle() line reading system("./warp2fluent -exchange -tent") is one fewer
-     place for a path to be wrong. Any of the three may still be given. */
-  for (cnt=1; cnt<argc; cnt++) {
-    if (strcmp(argv[cnt],"-exchange")==0) { EXCHANGE=1; argv[cnt]=(char *)""; }
+  /* Flags of the face-based tool, removed 2026-10-30 (t=2022 post 121).  Each is
+     refused with what replaced it, rather than ignored: a flag that silently does
+     nothing is how a run ends up not being the run it was meant to be. */
+  {
+    static const char *gone[][2]={
+      {"-o",        "the output is always warp_output.dat, which UDF.c reads by that name"},
+      {"-tent",     "the tent weight is always on"},
+      {"-link",     "use -linkzone <zone>; K is WARP_LINK_K in UDF.c, 1e10 1/s"},
+      {"-cells",    "the cells sent back are found from the mesh: the fluid cells next to -linkzone"},
+      {"-zone",     "the outer face of the link layer gets its profiles in the FLUENT BC panel; no ID is needed"},
+      {"-clamp",    "P and T are FLUENT's solved cell values, which FLUENT keeps above 1 Pa and 1 K"},
+      {"-pfloor",   "P is FLUENT's solved cell value, see -clamp"},
+      {"-tfloor",   "T is FLUENT's solved cell value, see -clamp"},
+      {"-globaldx", "the support is always measured cell by cell"},
+      {"-noudf",    "-exchange never writes the UDFs, the setup call always does"},
+      {"-udf",      "-exchange never writes the UDFs, the setup call always does"},
+      {"-xchg",     "the exchange directory is always xchg"},
+      {"-staged",   "the file Cycle() reads is always f2w.int"},
+      {"-timeout",  "the wait is XTIMEOUT, 600 s, at the top of warp2fluent.c"},
+      {"-poll",     "the look is every XPOLL, 0.2 s, at the top of warp2fluent.c"},
+      {"-mcols",    "the coordinate columns of -m are always detected"},
+      {"-linear",   "the link cells always take the tent average (t=2022 post 220)"},
+      {"-oneway",   "set WARP_COUPLED 0 by hand in UDF.c and UDF_fluent2warp.c (t=2022 post 220)"},
+    };
+    long g;
+    for (cnt=1; cnt<argc; cnt++)
+      for (g=0; g<(long)(sizeof(gone)/sizeof(gone[0])); g++)
+        if (strcmp(argv[cnt],gone[g][0])==0) {
+          fprintf(stderr,"\n\nwarp2fluent: %s was removed: %s.\n"
+                         "Drop it from the call. The flags are -ii -m -linkzone -interval -fluentspecies\n"
+                         "-transient -uds -psi -ri on the setup call, and -exchange [-relax a] in Cycle().\n\n",
+                  gone[g][0],gone[g][1]);
+          exit (EXIT_FAILURE);
+        }
   }
-  NOUDF=EXCHANGE;
   for (cnt=1; cnt<argc; cnt++) {
-    if (strcmp(argv[cnt],"-noudf")==0) { NOUDF=1; argv[cnt]=(char *)""; }
-    if (strcmp(argv[cnt],"-udf")==0)   { NOUDF=0; argv[cnt]=(char *)""; }
+    if (strcmp(argv[cnt],"-exchange")==0)  { EXCHANGE=1;  argv[cnt]=(char *)""; }
     if (strcmp(argv[cnt],"-transient")==0) { TRANSIENT=1; argv[cnt]=(char *)""; }
-    if (strcmp(argv[cnt],"-globaldx")==0) { GLOBALDX=1; argv[cnt]=(char *)""; }
+  }
+  for (cnt=1; cnt<argc-1; cnt++) {
+    if (strcmp(argv[cnt],"-ri")==0) {
+      if (snprintf(RIFILE,sizeof(RIFILE),"%s",argv[cnt+1])>=(int)sizeof(RIFILE)) {
+        fprintf(stderr,"\n\n-ri file name too long\n\n"); exit (EXIT_FAILURE);
+      }
+      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
+    }
+    if (strcmp(argv[cnt],"-relax")==0) {
+      RELAX=atof(argv[cnt+1]);
+      if (!(RELAX>0.0 && RELAX<=1.0)) {
+        fprintf(stderr,"\n\n-relax takes a weight 0 < a <= 1, got %s\n\n",argv[cnt+1]); exit (EXIT_FAILURE);
+      }
+      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
+    }
   }
   /* A transient exchange is one per time step unless asked otherwise; a steady
-     one is every 20 iterations, which is what it has always been. Reading
-     -interval below overrides either. */
+     one is every 20 iterations. -interval overrides either. */
   if (TRANSIENT) XINTERVAL=1;
   for (cnt=1; cnt<argc-1; cnt++) {
-    if (strcmp(argv[cnt],"-xchg")==0) {
-      snprintf(XDIR,sizeof(XDIR),"%s",argv[cnt+1]);
-      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
-    }
-    if (strcmp(argv[cnt],"-staged")==0) {
-      snprintf(XSTAGED,sizeof(XSTAGED),"%s",argv[cnt+1]);
-      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
-    }
-    if (strcmp(argv[cnt],"-timeout")==0) {
-      XTIMEOUT=atof(argv[cnt+1]);
-      if (XTIMEOUT<=0.0) {
-        fprintf(stderr,"\n\n-timeout must be a positive number of seconds, got %s\n\n",argv[cnt+1]);
-        exit (EXIT_FAILURE);
-      }
-      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
-    }
-    if (strcmp(argv[cnt],"-poll")==0) {
-      XPOLL=atof(argv[cnt+1]);
-      if (XPOLL<=0.0 || XPOLL>60.0) {
-        fprintf(stderr,"\n\n-poll must be a positive number of seconds not larger than 60, got %s\n\n",argv[cnt+1]);
-        exit (EXIT_FAILURE);
-      }
-      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
-    }
-    if (strcmp(argv[cnt],"-zone")==0) {
-      ZONEID=atoi(argv[cnt+1]);
-      ZONEID_GIVEN=1;
-      if (ZONEID<=0) {
-        fprintf(stderr,"\n\n-zone must be a positive FLUENT zone ID, got %s\n\n",argv[cnt+1]);
+    if (strcmp(argv[cnt],"-linkzone")==0) {
+      LINKZONE=atoi(argv[cnt+1]);
+      if (LINKZONE<=0) {
+        fprintf(stderr,"\n\n-linkzone must be the positive FLUENT cell zone ID of the link layer, got %s\n\n",argv[cnt+1]);
         exit (EXIT_FAILURE);
       }
       argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
     }
     if (strcmp(argv[cnt],"-interval")==0) {
       XINTERVAL=atoi(argv[cnt+1]);
-      XINTERVAL_GIVEN=1;
       if (XINTERVAL<=0) {
         fprintf(stderr,"\n\n-interval must be a positive number of FLUENT %s, got %s\n\n",
                 TRANSIENT?"time steps":"iterations",argv[cnt+1]);
@@ -2336,145 +3603,130 @@ int main(int argc, char **argv) {
         fprintf(stderr,"\n\n-fluentspecies was given an empty list\n\n");
         exit (EXIT_FAILURE);
       }
+      parse_fluentspecies();
+      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
+    }
+    if (strcmp(argv[cnt],"-uds")==0) {
+      if (snprintf(UDSLIST,sizeof(UDSLIST),"%s",argv[cnt+1])>=(int)sizeof(UDSLIST) || UDSLIST[0]=='\0') {
+        fprintf(stderr,"\n\n-uds needs a comma-separated list of CFDWARP variables, or none\n\n");
+        exit (EXIT_FAILURE);
+      }
+      UDSGIVEN=1;
+      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
+    }
+    if (strcmp(argv[cnt],"-psi")==0) {
+      if (strcmp(argv[cnt+1],"omega")==0) PSIEPS=0;
+      else if (strcmp(argv[cnt+1],"epsilon")==0) PSIEPS=1;
+      else {
+        fprintf(stderr,"\n\n-psi must be omega (CFDWARP TURBMODEL_KOMEGA*) or epsilon (TURBMODEL_KEPSILON),"
+                       " got %s\n\n",argv[cnt+1]);
+        exit (EXIT_FAILURE);
+      }
       argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
     }
   }
-  if (NOUDF && (ZONEID_GIVEN || XINTERVAL_GIVEN || FLSPEC[0]!='\0'))
-    fprintf(stdout,"NOTE: -zone/-interval/-fluentspecies only affect the generated UDF_fluent2warp.c,\n"
-                   "      and no UDF is being written on this call (-noudf, implied by -exchange).\n");
-  /* -transient is NOT in that note: on an -exchange call it still does something,
-     namely the clock check in xchg_finish() below. */
-  if (!EXCHANGE && (strcmp(XDIR,"xchg")!=0 || XTIMEOUT!=600.0 || XPOLL!=0.2 || strcmp(XSTAGED,"f2w.int")!=0))
-    fprintf(stdout,"NOTE: -xchg/-staged/-timeout/-poll only mean anything with -exchange, which was\n"
-                   "      not given. This call is an ordinary one-shot conversion.\n");
+  if (EXCHANGE && RIFILE[0]!='\0') {
+    fprintf(stderr,"\n\n-ri shapes the generated UDF_fluent2warp.c: give it on the setup call, not on -exchange.\n\n");
+    exit (EXIT_FAILURE);
+  }
+  if (!EXCHANGE && RELAX<1.0) {
+    fprintf(stderr,"\n\n-relax acts on the answer -exchange stages: give it on the -exchange call.\n\n");
+    exit (EXIT_FAILURE);
+  }
+  if (EXCHANGE && (LINKZONE>0 || FLSPEC[0]!='\0'))
+    fprintf(stdout,"NOTE: -linkzone/-interval/-fluentspecies only shape the generated UDFs, and\n"
+                   "      -exchange does not write them.\n");
 
   if (process_flag_string(argc, argv, "-ii", &input)!=2) {
     if (EXCHANGE) strcpy(input,"w2f.int"); else VALIDOPTIONS=FALSE;
   }
   if (process_flag_string(argc, argv, "-m", &mesh)!=2) {
-    if (EXCHANGE) strcpy(mesh,"fluent_bdry.mesh"); else VALIDOPTIONS=FALSE;
+    if (EXCHANGE) {
+      /* the name the setup call recorded; fluent_bdry.mesh for a folder set up
+         by an older warp2fluent, which wrote no warp2fluent.setup */
+      FILE *fs=fopen(XSETUP,"r");
+      char line[460];
+      strcpy(mesh,"fluent_bdry.mesh");
+      if (fs!=NULL) {
+        while (fgets(line,sizeof(line),fs)!=NULL) {
+          size_t len;
+          if (strncmp(line,"mesh ",5)!=0) continue;
+          len=strlen(line);
+          while (len>0 && (line[len-1]=='\n' || line[len-1]=='\r')) line[--len]='\0';
+          if (len>5 && len-5<400) strcpy(mesh,line+5);
+        }
+        fclose(fs);
+      } else {
+        fprintf(stdout,"NOTE: no %s (setup call of an older warp2fluent): -exchange reads\n"
+                       "      the link-cell centres from fluent_bdry.mesh.\n",XSETUP);
+      }
+    } else VALIDOPTIONS=FALSE;
   }
-  if (process_flag_string(argc, argv, "-o", &output)!=2) {
-    if (EXCHANGE) strcpy(output,"warp_output.dat"); else VALIDOPTIONS=FALSE;
-  }
+  if (!EXCHANGE && LINKZONE<=0) VALIDOPTIONS=FALSE;
 
   if (!VALIDOPTIONS) {
-    fprintf (stderr, "\nPROBLEM WITH FLAGS\n\n\nRequired and Optional Flags:\n\n"
-             "Flag      Arg                     Arg Type     Required?\n"
-             "----------------------------------------------------------\n"
-             "-ii       CFDWARP datafile        string       YES\n"
-             "-m        FLUENT mesh             string       YES\n"
-             "-o        Output file             string       YES\n"
-             "-tent     (no argument)            flag         NO\n"
-             "-clamp    (no argument)            flag         NO\n"
-             "-pfloor   pressure floor, Pa       double       NO\n"
-             "-tfloor   temperature floor, K     double       NO\n"
-             "-exchange (no argument)            flag         NO\n"
-             "-noudf    (no argument)            flag         NO\n"
-             "-udf      (no argument)            flag         NO\n"
-             "-xchg     exchange directory       string       NO\n"
-             "-staged   file Cycle() reads       string       NO\n"
-             "-timeout  wait for the peer, s     double       NO\n"
-             "-poll     directory look, s        double       NO\n"
-             "-zone     FLUENT interface zone ID  int          NO\n"
-             "-interval FLUENT iters per exchange int          NO\n"
-             "-fluentspecies  FLUENT species order, comma separated  NO\n"
-             "-transient (no argument)            flag         NO\n"
-             "----------------------------------------------------------\n"
-             "-transient generates the pair of UDFs for a TRANSIENT FLUENT run. It is\n"
-             "not cosmetic: FLUENT calls DEFINE_EXECUTE_AT_END once per iteration when\n"
-             "the solver is steady and once per TIME STEP when it is transient, so\n"
-             "without it -interval counts a unit that no longer exists, and the\n"
-             "non-blocking look that is right for a steady run lets FLUENT march\n"
-             "physical time on a profile CFDWARP has not sent yet. With it:\n"
-             "  - WARP_INTERVAL counts TIME STEPS and defaults to 1, one exchange per\n"
-             "    time step. Give -interval n for one every n.\n"
-             "  - UDF.c gains warp_wait_and_load, a DEFINE_ADJUST that BLOCKS at the\n"
-             "    start of the time step until CFDWARP's message for it is on disk,\n"
-             "    and warp_reload_at_end goes inert. Select warp_wait_and_load under\n"
-             "    Function Hooks -> Adjust; it is not optional, and UDF_fluent2warp.c\n"
-             "    refuses to answer rather than send back a step solved without it.\n"
-             "  - both files must be COMPILED, not interpreted: the wait uses\n"
-             "    nanosleep().\n"
-             "On an -exchange call -transient instead compares the physical time and\n"
-             "dt in FLUENT's answer against CFDWARP's own, and says so every exchange.\n"
-             "----------------------------------------------------------\n"
-             "-exchange runs one full CFDWARP <-> FLUENT exchange instead of a one-shot\n"
-             "conversion: it publishes the payload CFDWARP just wrote, converts it,\n"
-             "stamps it, waits for FLUENT's answer and stages that answer under the\n"
-             "name the control file reads. It replaces exchange.sh, so Cycle() reads\n"
-             "  WriteInterpolationFile(\"w2f.int\", ie,js+1, ie,je-1);\n"
-             "  system(\"./warp2fluent -exchange -tent\");\n"
-             "  ReadInterpolationFileZone(\"f2w.int\", ie,js+1, ie,je-1);\n"
-             "With -exchange, -ii, -m and -o default to w2f.int, fluent_bdry.mesh and\n"
-             "warp_output.dat, and -xchg, -staged, -timeout and -poll default to xchg,\n"
-             "f2w.int, 600 s and 0.2 s. Every path is relative to CFDWARP's working\n"
-             "directory, so there is nothing to place anywhere. -exchange also implies\n"
-             "-noudf, which suppresses the rewriting of UDF.c and UDF_fluent2warp.c: an\n"
-             "exchange does not change the UDF FLUENT compiled, and rewriting it once\n"
-             "per exchange only advances its generation stamp away from the one baked\n"
-             "into libudf, which makes checkudf.sh report a mismatch that is not one.\n"
-             "Give -udf to rewrite them anyway.\n"
-             "----------------------------------------------------------\n"
-             "-clamp generates UDF_fluent2warp.c with WARP_CLAMP 1: a face whose\n"
-             "absolute P or T is below the validity limit is raised to the floor and\n"
-             "SENT, rather than the exchange being refused. It does not repair the\n"
-             "face, it only stops the complaint, so leave it off until you know why\n"
-             "the value is low. Without -pfloor/-tfloor the floors default to the\n"
-             "smallest P and T in the CFDWARP interpolation file, which keeps a\n"
-             "clamped face in the range the rest of the interface is in.\n"
-             "----------------------------------------------------------\n"
-             "-zone, -interval and -fluentspecies fill in the three case-specific\n"
-             "settings of UDF_fluent2warp.c, the only ones this tool cannot read out\n"
-             "of the CFDWARP interpolation file. Give all three and the generated UDF\n"
-             "needs no editing at all; leave one out and it is emitted as a default\n"
-             "with a CHECK comment, as before. -fluentspecies takes the species in the\n"
-             "order your FLUENT mixture material lists them, bulk species last, eg\n"
-             "  ./warp2fluent -ii w2f.int -m fluent_bdry.mesh -o warp_output.dat \\\n"
-             "                -zone 13 -interval 45 -fluentspecies n,o2,o,no,n2\n"
-             "The names are matched against the CFDWARP species without regard to\n"
-             "case, and a CFDWARP species the list does not name is a hard error, not\n"
-             "a fallback: a wrong species mapping is otherwise silent all the way to\n"
-             "mass fractions arriving on the wrong species.\n"
-             "----------------------------------------------------------\n"
-             "Eg: \n"
-             "./warp2fluent -ii datafile -m fluentmesh.dat -o warp_output.dat\nWill read input CFDWARP interpolation datafile (2D or 3D) obtained with the -oi flag, the FLUENT mesh and assign the CFDWARP fluid and/or emfield variables to the FUENT face centers.\n\n");
+    fprintf (stderr, "\nPROBLEM WITH FLAGS\n\n"
+             "warp2fluent couples CFDWARP to FLUENT through a link layer: one layer of\n"
+             "FLUENT cells (a cell zone of its own) centred on the CFDWARP node plane that\n"
+             "writes the interpolation file, held to CFDWARP's state by penalty sources.\n"
+             "FLUENT's first solved cells, next to the link layer, are centred on the\n"
+             "CFDWARP plane that reads FLUENT's answer. FLUENT must be density-based.\n\n"
+             "SETUP CALL, once, in the directory FLUENT starts from:\n"
+             "  ./warp2fluent -ii seed.int -m fluent_bdry.mesh -linkzone 8 [-interval 40]\n"
+             "                [-fluentspecies n,o2,o,no,n2] [-transient]\n"
+             "                [-uds Tv,Te,phi | none] [-psi omega|epsilon] [-ri read.int]\n"
+             "writes warp_output.dat, UDF.c, UDF_fluent2warp.c and warp2fluent.setup\n"
+             "(the -m name, for -exchange).\n\n"
+             "Flag            Arg                                   Required?\n"
+             "--------------------------------------------------------------------\n"
+             "-ii             CFDWARP interpolation file, link plane  YES\n"
+             "-m              FLUENT link-cell centres                YES\n"
+             "-linkzone       FLUENT cell zone ID of the link layer   YES\n"
+             "-interval       FLUENT iterations (time steps with      NO, 20 (1)\n"
+             "                -transient) per exchange\n"
+             "-fluentspecies  FLUENT species, see below               if CFDWARP has\n"
+             "                                                        2+ species\n"
+             "-transient      transient FLUENT run                    NO\n"
+             "-uds            CFDWARP variables carried by FLUENT     NO, all of them\n"
+             "                user-defined scalars 0, 1, ... or none\n"
+             "-psi            omega or epsilon: what CFDWARP's psi is NO, omega\n"
+             "-ri             CFDWARP read nodes (interpolation file  NO: records at\n"
+             "                written on them): FLUENT sends its      cell centroids\n"
+             "                state AT them, cell value + gradient\n"
+             "-relax a        exchange call: f2w.int = prev +         NO, 1\n"
+             "                a (new - prev)\n"
+             "--------------------------------------------------------------------\n"
+             "Variables beyond velocity, P, T and the species are exchanged too: k with\n"
+             "FLUENT's k, psi with its omega (or epsilon), and any other (Tv, Te, phi, ...)\n"
+             "with a FLUENT user-defined scalar, in file order unless -uds says otherwise,\n"
+             "eg -uds Te,phi. Where FLUENT does not solve one of them, CFDWARP gets T back\n"
+             "for Tv and Te and its own value for the rest; with none of the EMField ones,\n"
+             "no EMField section is sent and CFDWARP keeps its own.\n"
+             "--------------------------------------------------------------------\n"
+             "-fluentspecies lists the species in the order the FLUENT mixture material\n"
+             "lists them, bulk species last, spelled as FLUENT spells them, eg\n"
+             "  -fluentspecies n,o2,o,no,n2\n"
+             "Every CFDWARP species must be in the list. One FLUENT does not carry at all\n"
+             "is given as name=value and reaches CFDWARP at that fixed mass fraction, eg\n"
+             "  -fluentspecies nh3,n2=1e-6\n"
+             "for FLUENT running pure NH3 against a CFDWARP NH3/N2 mixture: if only one\n"
+             "species is left, FLUENT is taken to solve no species equation and that\n"
+             "species gets 1 minus the fixed ones.\n"
+             "--------------------------------------------------------------------\n"
+             "-m takes the link-cell centres, one point per line, bare or as FLUENT's\n"
+             "File -> Export -> Solution Data, ASCII, Cell-Centered, of the link zone.\n"
+             "--------------------------------------------------------------------\n"
+             "EXCHANGE CALL, in Cycle(), once per exchange:\n"
+             "  WriteInterpolationFileZone(\"w2f.int\", ie-1,js, ie-1,je);\n"
+             "  system(\"./warp2fluent -exchange\");      (or -exchange -relax 0.5)\n"
+             "  ReadInterpolationFileZone(\"f2w.int\", ie,js, ie,je);\n"
+             "It publishes w2f.int as xchg/w2f.<n>.int, converts it to warp_output.dat on\n"
+             "the -m points of the setup call, waits for FLUENT's answer and stages it as\n"
+             "f2w.int. The call is the same for a steady and a transient run: when either\n"
+             "side is transient it checks, every exchange, that the two codes are at the\n"
+             "same physical time and dt, and says so in xchg/warp2fluent.<n>.log.\n\n");
     exit (EXIT_FAILURE);
   }
-  for (cnt=1; cnt<argc; cnt++) if (strcmp(argv[cnt],"-tent")==0) TENTWEIGHT=1;
-  if (TENTWEIGHT) {
-    /* remove it before find_remaining_options complains about it */
-    for (cnt=1; cnt<argc; cnt++) if (strcmp(argv[cnt],"-tent")==0) argv[cnt]=(char *)"";
-  }
-  /* -clamp, -pfloor, -tfloor. Same blank-out trick as -tent: process_flag_string
-     is for required string flags, and find_remaining_options rejects anything it
-     has not seen. A negative floor is refused here rather than baked into the
-     UDF, where it would silently disable the check it is supposed to replace. */
-  for (cnt=1; cnt<argc; cnt++) {
-    if (strcmp(argv[cnt],"-clamp")==0) { CLAMP=1; argv[cnt]=(char *)""; }
-  }
-  for (cnt=1; cnt<argc-1; cnt++) {
-    if (strcmp(argv[cnt],"-pfloor")==0) {
-      pfloor_cl=atof(argv[cnt+1]);
-      if (pfloor_cl<=0.0) {
-        fprintf(stderr,"\n\n-pfloor must be a positive absolute pressure in Pa, got %s\n\n",argv[cnt+1]);
-        exit (EXIT_FAILURE);
-      }
-      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
-    }
-    if (strcmp(argv[cnt],"-tfloor")==0) {
-      tfloor_cl=atof(argv[cnt+1]);
-      if (tfloor_cl<=0.0) {
-        fprintf(stderr,"\n\n-tfloor must be a positive temperature in K, got %s\n\n",argv[cnt+1]);
-        exit (EXIT_FAILURE);
-      }
-      argv[cnt]=(char *)""; argv[cnt+1]=(char *)"";
-    }
-  }
-  if ((pfloor_cl>0.0 || tfloor_cl>0.0) && !CLAMP)
-    fprintf(stdout,"NOTE: -pfloor/-tfloor were given without -clamp, so WARP_CLAMP is 0 and the\n"
-                   "      floors are written into the UDF but not used. Add -clamp to enable them,\n"
-                   "      or set WARP_CLAMP to 1 at the top of UDF_fluent2warp.c.\n");
   RET = find_remaining_options ( argc, argv, &options );
   if ( RET >= 1 ) {
     fprintf ( stderr, "\n\nThe following command line options could not be processed: %s\n\n", options );
@@ -2654,6 +3906,50 @@ int main(int argc, char **argv) {
   for (cnt = 0; cnt < numvars_emfield_file; cnt++) printf("%s ",initvar_emfield_names_file[cnt]);
   printf("\n");
 
+  /* -fluentspecies against the CFDWARP species, before anything is written.  Not
+     needed on an -exchange call, which writes no UDF. */
+  if (!EXCHANGE) {
+    long nwarp=0, l, e;
+    for (cnt=0; cnt<numvars_fluid_file; cnt++) if (strncmp(initvar_fluid_names_file[cnt],"w_",2)==0) nwarp++;
+    if (nwarp>1 && FLSPEC[0]=='\0') {
+      fprintf(stderr,"\n\nCFDWARP carries %ld species, so -fluentspecies is needed: the FLUENT mixture\n"
+                     "species in FLUENT's order, bulk last, eg -fluentspecies n,o2,o,no,n2. Read the\n"
+                     "order with /define/materials/list-properties <mixture>. Nothing was written.\n\n",nwarp);
+      exit (EXIT_FAILURE);
+    }
+    if (nwarp>1) {
+      for (cnt=0; cnt<numvars_fluid_file; cnt++) {
+        if (strncmp(initvar_fluid_names_file[cnt],"w_",2)!=0) continue;
+        if (fluent_species_entry(initvar_fluid_names_file[cnt])<0) {
+          fprintf(stderr,"\n\n-fluentspecies \"%s\" does not name the CFDWARP species %s. Every\n"
+                         "CFDWARP species must be listed: spelled as FLUENT spells it if FLUENT carries\n"
+                         "it, or as name=value if it does not. Nothing was written.\n\n",
+                  FLSPEC,initvar_fluid_names_file[cnt]);
+          exit (EXIT_FAILURE);
+        }
+      }
+      if (FLSPEC_NFL==0) {
+        fprintf(stderr,"\n\n-fluentspecies \"%s\" gives every species a fixed value, which leaves FLUENT\n"
+                       "with no species at all. Nothing was written.\n\n",FLSPEC);
+        exit (EXIT_FAILURE);
+      }
+      for (l=0; l<FLS_N; l++) {
+        e=-1;
+        for (cnt=0; cnt<numvars_fluid_file; cnt++)
+          if (strncmp(initvar_fluid_names_file[cnt],"w_",2)==0 && fluent_species_entry(initvar_fluid_names_file[cnt])==l) e=cnt;
+        if (e>=0) continue;
+        if (FLS_FIXED[l]) {
+          fprintf(stderr,"\n\n-fluentspecies gives %s a fixed value, but CFDWARP has no species %s.\n\n",
+                  FLS_NAME[l],FLS_NAME[l]);
+          exit (EXIT_FAILURE);
+        }
+        fprintf(stdout,"NOTE: FLUENT species %s is not a CFDWARP species; it only holds a place in the\n"
+                       "      FLUENT order and is neither sent nor sourced.\n",FLS_NAME[l]);
+      }
+    } else if (FLSPEC[0]!='\0')
+      fprintf(stdout,"NOTE: CFDWARP carries one species, so -fluentspecies is not used.\n");
+  }
+
   // Parse FLUENT inputs
 
   fluent_output = fopen(output, "w");
@@ -2663,35 +3959,20 @@ int main(int argc, char **argv) {
   }
 
   fprintf ( stdout, "Reading FLUENT boundary mesh face data...");
-  meshdata = fopen(mesh, "r");
-  if (!meshdata) {
-    fprintf(stderr, "Could not open FLUENT mesh file %s\n", mesh);
-    return 1;
-  }
-
-  double tmp[numdim_read];
-  if (IS_3D) {
-    while (fscanf(meshdata, "%lf %lf %lf", &tmp[0], &tmp[1], &tmp[2]) == 3) {
-      numfaces++;
-    }
-  } else {
-    while (fscanf(meshdata, "%lf %lf", &tmp[0], &tmp[1]) == 2) {
-      numfaces++;
+  double *x_mesh_flat;
+  x_mesh_flat=read_fluent_bdry_mesh(mesh, numdim_read, &numfaces);
+  if (!EXCHANGE) {
+    FILE *fs=fopen(XSETUP,"w");
+    if (fs==NULL || fprintf(fs,"mesh %s\n",mesh)<0 || fclose(fs)!=0) {
+      fprintf(stderr,"\n\nCould not write %s, which tells -exchange the -m file name.\n\n",XSETUP);
+      exit (EXIT_FAILURE);
     }
   }
-  printf("%ld FLUENT face centers read...",numfaces);
-
   x_mesh=(dim_t *)malloc(numfaces*sizeof(dim_t));
-  rewind(meshdata);
-  for (l_mesh = 0; l_mesh < numfaces; l_mesh++) {
-    if (IS_3D) {
-      if (fscanf(meshdata, "%lf %lf %lf", &x_mesh[l_mesh][0], &x_mesh[l_mesh][1], &x_mesh[l_mesh][2]) != 3) 
-      return 1;
-    } else {
-      if (fscanf(meshdata, "%lf %lf", &x_mesh[l_mesh][0], &x_mesh[l_mesh][1]) != 2) 
-      return 1;      
-    }
-  }
+  for (l_mesh = 0; l_mesh < numfaces; l_mesh++)
+    for (dim = 0; dim < numdim_read; dim++) x_mesh[l_mesh][dim]=x_mesh_flat[l_mesh*numdim_read+dim];
+  free(x_mesh_flat);
+  printf("  %ld FLUENT face centers read...",numfaces);
   fprintf ( stdout, "done.\n");
 
   // Interpolate to FLUENT mesh
@@ -2741,8 +4022,9 @@ int main(int argc, char **argv) {
       fprintf(fluent_output,"%.16E %.16E ",x_mesh[l_mesh][0],x_mesh[l_mesh][1]);
     }
     if (weight[l_mesh]>1e-99){
-      for (cnt=0; cnt<numvars_fluid_file; cnt++) {
+      for (cnt=0; cnt<numvars_fluid_file; cnt++)
         interpolated_vars[l_mesh][cnt]=interpolated_vars[l_mesh][cnt]/weight[l_mesh];
+      for (cnt=0; cnt<numvars_fluid_file; cnt++) {
         fprintf(fluent_output,"%.16E ",interpolated_vars[l_mesh][cnt]);
       }
     } else {
@@ -2802,11 +4084,23 @@ int main(int argc, char **argv) {
   for (cnt=0; cnt<numvars_emfield_file; cnt++) allvarnames[numvars_fluid_file+cnt]=initvar_emfield_names_file[cnt];
   for (cnt=0; cnt<numvars_all; cnt++) allcnames[cnt]=(char *)malloc(PROFILENAMELENGTH*sizeof(char));
   find_profile_names(allvarnames,numvars_all,allcnames);
+  classify_extra_vars(allvarnames,numvars_fluid_file,numvars_all);
+  if (XNEXTRA>0 && !EXCHANGE) {
+    fprintf ( stdout, "Variables beyond velocity, P, T and the species:\n");
+    for (cnt=0; cnt<numvars_all; cnt++) {
+      if (XKIND[cnt]==XK_K || XKIND[cnt]==XK_PSI)
+        fprintf ( stdout, "  %-8s <-> FLUENT %s (%s), source %s\n", allvarnames[cnt], xturb_acc(XKIND[cnt]),
+                  xturb_eqn(XKIND[cnt]), xturb_src(XKIND[cnt]));
+      else if (XKIND[cnt]==XK_UDS && XUDS[cnt]>=0)
+        fprintf ( stdout, "  %-8s <-> FLUENT User Scalar %ld, source link_%s\n", allvarnames[cnt], XUDS[cnt], allcnames[cnt]);
+      else if (XKIND[cnt]==XK_UDS)
+        fprintf ( stdout, "  %-8s     not exchanged with FLUENT (not in -uds)\n", allvarnames[cnt]);
+    }
+  }
 
-  if (NOUDF) {
-    fprintf ( stdout, "Not writing UDF.c: this call only converts. The UDF FLUENT compiled is\n"
-                      "unchanged by an exchange, and rewriting it would advance its generation\n"
-                      "stamp away from the one baked into libudf. Add -udf to write it anyway.\n");
+  if (EXCHANGE) {
+    fprintf ( stdout, "Not writing UDF.c: an exchange only converts. The UDF FLUENT compiled is\n"
+                      "unchanged by an exchange; the setup call writes it.\n");
   } else {
     fprintf ( stdout, "Writing FLUENT UDF...");
     write_udf_file("UDF.c",allvarnames,allcnames,numvars_all,numdim_read,output,numfaces);
@@ -2832,60 +4126,59 @@ int main(int argc, char **argv) {
   dxwarp=mesh_mean_spacing((const double *)x_file,numnodes,numdim_read);
   dxfluent=mesh_mean_spacing((const double *)x_mesh,numfaces,numdim_read);
   fprintf ( stdout, "Interface spacing: CFDWARP %E m, FLUENT %E m.\n",dxwarp,dxfluent);
-  if (dxfluent>=dxwarp)
+  WSEED_N=numnodes;
+  WSEED=(double *)malloc(sizeof(double)*(numnodes>0?numnodes:1)*numdim_read*(numdim_read+1));
+  for (l_file=0; l_file<numnodes; l_file++){
+    for (dim=0; dim<numdim_read; dim++){
+      WSEED[l_file*numdim_read*(numdim_read+1)+dim]=x_file[l_file][dim];
+      WSEED[l_file*numdim_read*(numdim_read+1)+1*numdim_read+dim]=dx1_file[l_file][dim];
+      WSEED[l_file*numdim_read*(numdim_read+1)+2*numdim_read+dim]=dx2_file[l_file][dim];
+      if (numdim_read>2) WSEED[l_file*numdim_read*(numdim_read+1)+3*numdim_read+dim]=dx3_file[l_file][dim];
+    }
+  }
+  {
+    /* FLUENT link-cell centres that ARE CFDWARP nodes (a matched link): then every
+       link cell takes one node's state exactly and the warning below is moot. */
+    long l_mesh, nmatch=0;
+    double d2, d2min;
+    for (l_mesh=0; l_mesh<numfaces; l_mesh++){
+      d2min=1e99;
+      for (l_file=0; l_file<numnodes; l_file++){
+        d2=0.0;
+        for (dim=0; dim<numdim_read; dim++) d2+=sqr(x_mesh[l_mesh][dim]-x_file[l_file][dim]);
+        if (d2<d2min) d2min=d2;
+      }
+      if (sqrt(d2min)<1e-6*dxwarp) nmatch++;
+    }
+    MATCHED=(numfaces>0 && nmatch==numfaces);
+    if (MATCHED)
+      fprintf ( stdout, "Every one of the %ld FLUENT link-cell centres is a CFDWARP node (within 1e-6 of\n"
+                        "the CFDWARP spacing): each link cell takes that node's state exactly.\n",numfaces);
+  }
+  if (dxfluent>=dxwarp && !MATCHED)
     fprintf ( stdout, "WARNING: the FLUENT interface mesh is not finer than the CFDWARP one, so no\n"
                       "         dx1/dx2 can both cover every CFDWARP node and stay clear of its\n"
                       "         neighbours. The zone read is then a smoother and the CFDWARP\n"
                       "         residual will not settle; judge the coupling on the interface\n"
                       "         movement per exchange instead.\n");
-  iPfile=-1; iTfile=-1;
-  for (cnt=0; cnt<numvars_fluid_file; cnt++) {
-    if (strcmp(initvar_fluid_names_orig[cnt],"P")==0) iPfile=cnt;
-    if (strcmp(initvar_fluid_names_orig[cnt],"T")==0) iTfile=cnt;
+  if (!EXCHANGE && RIFILE[0]!='\0') {
+    RN_X=read_int_positions(RIFILE,numdim_read,&RN_N);
+    fprintf ( stdout, "-ri: %ld CFDWARP read nodes from %s: FLUENT will send its state at them.\n",RN_N,RIFILE);
   }
-  pfloor_use=1.0e-03; tfloor_use=1.0e-03; pmean_file=-1.0;
-  if (iPfile>=0 && numfaces>0) {
-    pfloor_use=interpolated_vars[0][iPfile];
-    pmean_file=0.0;
-    for (l_mesh=0; l_mesh<numfaces; l_mesh++) {
-      if (interpolated_vars[l_mesh][iPfile]<pfloor_use) pfloor_use=interpolated_vars[l_mesh][iPfile];
-      pmean_file+=interpolated_vars[l_mesh][iPfile];
-    }
-    pmean_file/=(double)numfaces;
-    if (pfloor_use<=0.0) {
-      fprintf ( stdout, "WARNING: the smallest pressure in the CFDWARP file is %E Pa, which cannot be\n"
-                        "         used as a floor. WARP_PFLOOR falls back to %E Pa; set it with\n"
-                        "         -pfloor if you mean to use -clamp at all.\n", pfloor_use, 1.0e-03);
-      pfloor_use=1.0e-03;
-    }
-  }
-  if (iTfile>=0 && numfaces>0) {
-    tfloor_use=interpolated_vars[0][iTfile];
-    for (l_mesh=0; l_mesh<numfaces; l_mesh++)
-      if (interpolated_vars[l_mesh][iTfile]<tfloor_use) tfloor_use=interpolated_vars[l_mesh][iTfile];
-    if (tfloor_use<=0.0) tfloor_use=1.0e-03;
-  }
-  if (pfloor_cl>0.0) pfloor_use=pfloor_cl;
-  if (tfloor_cl>0.0) tfloor_use=tfloor_cl;
-
-  if (NOUDF) {
-    fprintf ( stdout, "Not writing UDF_fluent2warp.c either, same reason.\n");
-  } else {
+  if (!EXCHANGE) {
     fprintf ( stdout, "Writing FLUENT-to-CFDWARP UDF...");
     write_fluent2warp_udf_file("UDF_fluent2warp.c",initvar_fluid_str_file,initvar_fluid_names_orig,
                                numvars_fluid_file,numdim_read,numspec_read,xstation,dx1mean,dx2mean,
                                dx3mean,
                                numflux_read,windowis,windowie,iter,effiter_U,effiter_R,CFL,
-                               dxwarp,dxfluent,numfaces,CLAMP,pfloor_use,tfloor_use,pmean_file);
+                               dxwarp,dxfluent,numfaces,
+                               initvar_emfield_names_file,numvars_emfield_file,initvar_emfield_str_file,
+                               ISREAD_EMFIELD?numflux_emfield_read:0,ISREAD_EMFIELD?Lc:1.0,
+                               ISREAD_EMFIELD?effiter_U_emfield:0.0,ISREAD_EMFIELD?effiter_R_emfield:0.0);
     fprintf ( stdout, "done.\n");
   }
-  if (CLAMP && !NOUDF)
-    fprintf ( stdout, "WARP_CLAMP is 1: a face whose absolute P is below %E Pa or whose T is below\n"
-                      "%E K will be RAISED to %E Pa / %E K and sent, not refused. CFDWARP stores\n"
-                      "the floor as a measurement. The exchange reports the count every time.\n",
-              1.0e-03, 1.0e-03, pfloor_use, tfloor_use);
 
-  fprintf ( stdout, "\nFLUENT profile names (pick these from the boundary condition drop-down lists):\n");
+  fprintf ( stdout, "\nFLUENT profile names, for the outer face of the link layer:\n");
   for (cnt=0; cnt<numvars_all; cnt++) {
     fprintf ( stdout, "  %-20s -> %s_profile\n", allvarnames[cnt], allcnames[cnt]);
   }

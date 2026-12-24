@@ -7,6 +7,52 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 23d
+  * the warp2fluent tool couples CFDWARP and FLUENT through a link layer instead of a face: one
+    FLUENT cell zone (-linkzone) centred on the CFDWARP plane that writes the interpolation file,
+    whose whole state is driven to CFDWARP's by penalty sources written into UDF.c;
+    UDF_fluent2warp.c sends back FLUENT's first solved cells next to the link zone, found from the
+    mesh connectivity; FLUENT must use the density-based solver
+  * warp2fluent: new setup flags -linkzone, -uds, -psi and -ri, and -relax for -exchange; k, omega
+    or epsilon, and the other CFDWARP variables (Tv, Te, phi, ...) are exchanged through FLUENT's
+    k, omega/epsilon and user-defined scalars; -fluentspecies accepts name=value for a CFDWARP
+    species FLUENT does not carry; -m also reads a FLUENT ASCII solution data export
+  * warp2fluent: the flags -o, -tent, -zone, -clamp, -pfloor, -tfloor, -globaldx, -udf, -noudf,
+    -xchg, -staged, -timeout and -poll are removed, each refused with a message saying what
+    replaced it; -exchange no longer needs -transient
+  * in /tools/warp2fluent.c
+    - added mesh_token_is_number(): tells whether a field of the -m file is a number
+    - added mesh_split(): splits a line of the -m file on whitespace and commas
+    - added read_fluent_bdry_mesh(): reads the -m file, either a plain list of points or a FLUENT
+      ASCII export, and refuses a layout it does not recognize
+    - added parse_fluentspecies(): parses -fluentspecies once, including the name=value entries
+    - added fluent_species_entry(): the -fluentspecies entry naming a CFDWARP species
+    - added is_default_var(): tells whether a variable is velocity, P, T or a species
+    - added classify_extra_vars(): sorts the other variables into k, omega/epsilon and
+      user-defined scalars (-uds)
+    - added xturb_acc(): FLUENT cell accessor of k or omega/epsilon
+    - added xturb_sv(): FLUENT storage of k or omega/epsilon
+    - added xturb_src(): name of the link source of k or omega/epsilon
+    - added xturb_eqn(): FLUENT equation of k or omega/epsilon
+    - added write_link_sources_extra(): writes into UDF.c the link sources of the variables beyond
+      velocity, P, T and the species
+    - added write_link_report_extra(): writes the link_report lines of those variables
+    - added write_link_sources(): writes into UDF.c the penalty sources of the link layer
+    - added write_exact_read_head(): writes into UDF_fluent2warp.c the CFDWARP read nodes of -ri
+    - added write_extra_fill(): writes the line sending one of the extra variables back to CFDWARP
+    - added read_int_positions(): reads the node positions of the -ri interpolation file
+    - added relax_load(): loads an interpolation file for -relax
+    - added relax_staged(): with -relax, under-relaxes the file FLUENT sends against the previous one
+    - in fluent_species_index(), the -fluentspecies entries given a fixed value are skipped
+    - in find_interpolation_weight(), the weight is always the tent weight (no 3e-4 floor)
+    - in xchg_finish(), the time/dt check is made whenever either side is transient, and -relax is
+      applied
+    - in write_udf_file(), the instructions are for the link layer and its sources are written
+    - in write_fluent2warp_udf_file(), FLUENT's first solved cells next to the link zone are found
+      from the mesh connectivity and sent back, with k, omega/epsilon and the user-defined scalars
+    - in main(), the flags -linkzone, -uds, -psi, -ri and -relax are added and the removed flags
+      are refused with a message
+
 2026 DEC 23c
   * VibSpecies() is now needed only in the Model() module of the control file: a Model() call of
     the _Navier-Stokes_plasma, _Favre-Reynolds_plasma or _Favre-Reynolds_Tv fluid module made at
