@@ -7,6 +7,15 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 23c
+  * VibSpecies() is now needed only in the Model() module of the control file: a Model() call of
+    the _Navier-Stokes_plasma, _Favre-Reynolds_plasma or _Favre-Reynolds_Tv fluid module made at
+    runtime, such as Model(NavierStokesPlasma(Temax=...);), no longer stops with "VibSpecies() must
+    be called"; the vibrating species set in the control file are kept
+  * in /model/share/fluid_vib.c
+    - in read_model_fluid_vib(), the check that VibSpecies is given is made only when the control
+      file is read (gl->CONTROL_READ is FALSE)
+
 2026 DEC 23b
   * new electron energy model TEMODEL_TRANSPORT_PARENT2027 for the _Navier-Stokes_plasma and
     _Favre-Reynolds_plasma fluid modules: the bulk electron energy equation of the Birth-Potential

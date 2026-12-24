@@ -311,7 +311,8 @@ void read_model_fluid_vib(SOAP_codex_t *codex){
   if (SOAP_is_var_in_codex(codex, "N2VIBMODEL")) fatal_error_N2VIBMODEL_deprecated(codex);
   if (SOAP_is_var_in_codex(codex, "N2VIBJOULEHEATING")) fatal_error("The parameter N2VIBJOULEHEATING is deprecated. Replace N2VIBJOULEHEATING=YES; by QEVMODEL=QEVMODEL_PARENT2024; and N2VIBJOULEHEATING=NO; by QEVMODEL=QEVMODEL_NONE;.");
   if (SOAP_is_var_in_codex(codex, "N2VIBJOULEHEATINGMODEL")) fatal_error("The parameter N2VIBJOULEHEATINGMODEL is deprecated. Use QEVMODEL instead.");
-  if (!gl->model.fluid.VIBSPECIESREAD) 
+  /* VibSpecies() is needed only when the control file is read; at runtime, the species set then are kept */
+  if (!gl->CONTROL_READ && !gl->model.fluid.VIBSPECIESREAD) 
     fatal_error("VibSpecies() must be called within Model(%s()). List the species with vibrationally excited states, for example VibSpecies(\"N2\");. Use VibSpecies(); if no species has vibrationally excited states.",_FLUID_ACTIONNAME);
 
   find_int_var_from_codex(codex,"TAUVTMODEL",&gl->model.fluid.TAUVTMODEL);
