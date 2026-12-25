@@ -79,7 +79,7 @@ void find_dQbeam_dU(np_t np, gl_t *gl, flux_t dQbeamdU);
      - nb ballistic groups, with the species ordered as the bulk electrons (speceminus=0), the groups 1 to nb,
        and then the heavy species; specegroup(j) is the species of group j
      - in gl->model.chem: BALLISTIC, beamdir, epsborn, kturnmax, phiemit and the potential windows phimid, Deltaphi and r
-     - numQballistic, QB_BORN, QB_BEAM, QB_RUN, QB_THRESHOLD and find_Q_ballistic()
+     - numQballistic, QB_BULKGAIN, QB_BULKLOSS, QB_GROUPLOSS, QB_GROUPGAIN and find_Q_ballistic()
 
    The fluid module must provide:
      - an electron energy equation (fluxee), and in gl->model.fluid: chibmin, INCLUDE_E_EFFECTS_ON_ELECTRON_MOBILITY and
@@ -117,6 +117,8 @@ void find_dQbeam_dU(np_t np, gl_t *gl, flux_t dQbeamdU);
   void update_Nk_electrons_at_cathode_ballistic(np_t *np, gl_t *gl, long lA, long lB, long lC, long theta, long thetasgn, double gamma, spec_t Nk);
 
   void update_Nk_electrons_at_anode_ballistic(np_t *np, gl_t *gl, long lA, long lB, spec_t Nk);
+
+  void update_Nk_ballistic_groups_at_wall(np_t *np, gl_t *gl, long lA, long lB, long lC, long theta, long thetasgn, double gamma, spec_t Nk);
 
   /* post variables */
   void find_post_variable_name_ballistic(long varnum, char *varname);

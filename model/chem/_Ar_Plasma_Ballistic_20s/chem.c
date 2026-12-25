@@ -26,23 +26,25 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 /*
 Ballistic electron model (birth-potential multigroup model) in argon:
 B. Parent and B. Perry, "Birth-Potential Multigroup Fluid Model for Ballistic Electrons:
-Breakdown and Cathode Sheath Regimes", arXiv:2610.02139, 2026 [parent2026].
-The ionization by an external electron beam (Reaction 8) follows B. Parent, M. N. Shneider and
+Breakdown and Cathode Sheath Regimes", arXiv:2610.02139, 2026, revised version v48a [parent2026].
+The ionization by an external electron beam (Reaction 10) follows B. Parent, M. N. Shneider and
 S. O. Macheret, "Sheath governing equations in computational weakly-ionized plasmadynamics",
-J. Comput. Phys. 232:234-251, 2013 [parent2013].
+J. Comput. Phys. 232:234-251, 2013 [parent2013]; it is not part of Table 1 of parent2026.
 
 Species 0 is the bulk electron group; species 1..nb-1 are the volumetric ballistic groups
 ordered by energy (1 is the least energetic) and species nb is the group of the electrons
 emitted from the cathode. The equation numbers below refer to parent2026.
 
 The reactions of Table 1 are not in standard form: their products carry fractional weights
-(f_j, g_j, chi_bk) that depend on the potential, on the electric field and on N_Ar.
-The source terms and their Jacobian are hence hard-coded here rather than built on chem_share.c.
-Each reaction is written as a rate of progress omega (1/(m3 s)) and its derivatives, and every
-contribution to the Jacobian goes through add_to_dW_term(), which, as in chem_share.c, keeps only
-the negative contributions unless TEST is defined; the one exception is the gain of the bulk in
-Reaction 6 (see find_W_dW_parent2026()). A species that is not changed by a reaction
-(Ar in the elastic and excitation collisions and in the thermal runaway) is left out of both sides.
+(f_j, g_j, chi_bk, Y) that depend on the potential, on the electric field, on N_Ar and on the energy
+of the electron. The source terms and their Jacobian are hence hard-coded here rather than built on
+chem_share.c. Each reaction is written as a rate of progress omega (1/(m3 s)) with its derivatives,
+and each of its products as a weight nu per event; find_W_Q_parent2026() adds to W the mass of the
+products and to Q the energy they carry. Every contribution to the Jacobian of W goes through
+add_to_dW_term(), which, as in chem_share.c, keeps only the negative contributions unless TEST is
+defined; the one exception is the gain of the bulk in Reaction 6. A species that is not changed by
+a reaction (Ar in Reactions 3, 4 and 7, e0 in Reaction 9 and e_b in Reaction 8) is left out of both
+sides; the bulk electron of Reaction 1 is written on both sides.
 */
 
 #include <model/chem/_chem.h>
@@ -63,6 +65,16 @@ Reaction 6 (see find_W_dW_parent2026()). A species that is not changed by a reac
 #error The Ar_Plasma_Ballistic_20s chemical solver can not be compiled with a fluid module without plasma support.
 #endif
 
+/* tables in the electron energy, from XTAB_EPSMIN to XTAB_EPSMAX eV, uniform in ln(eps); they depend
+   only on the cross-sections and on epsOPB, and are built once the control file is read */
+#define NXTAB 2000
+#define XTAB_EPSMIN 0.05
+#define XTAB_EPSMAX 2.0e4
+static double xtab_lnmin,xtab_dln;
+static double xtab_EcritN[NXTAB];  /* Ecrit(eps)/N_Ar in V m2, Eqs. (11) and (12) */
+static double xtab_back[NXTAB];    /* sigma_back/sigma_mom, Eqs. (15) and (88) */
+
+
 void write_model_chem_template(FILE **controlfile){
   wfprintf(*controlfile,
     "  %s(\n"
@@ -71,11 +83,14 @@ void write_model_chem_template(FILE **controlfile){
     "    phicathode=0.0;     {V, potential of the cathode}\n"
     "    epsemit=1.0;        {eV, energy of the electrons emitted from the cathode}\n"
     "    Tborn=1600.0;       {K, temperature at which electrons are created in the volume}\n"
-    "    zeta=0.8;           {straggling parameter of the runaway partition (Eq. 12)}\n"
-    "    EcritfactReaction7=5.0; {ratio of the critical field of Reaction 7, Ecrit7, to Ecrit (Eq. 10); 1e99 turns Reaction 7 off}\n"
-    "    chi0=0.5;           {share of the bulk electrons that can be re-collimated (Eq. 34)}\n"
-    "    kturnmax=1e12;      {1/s, cap on the turning point rate coefficient (Eq. 32)}\n"
-    "    Qbeamext=0.0;       {W/m3, power deposited by an external electron beam (Reaction 8)}\n"
+    "    a=1.09;             {constant a of the runaway fraction (Eq. 13)}\n"
+    "    q=2.12;             {constant q of the runaway fraction (Eq. 13)}\n"
+    "    epsOPB=10.0;        {eV, shape parameter of the energy distribution of the secondaries (Eq. 28)}\n"
+    "    epspair=25.35;      {eV, energy spent per ionization after de-beaming (Eq. 41)}\n"
+    "    epssub=4.455;       {eV, energy of the electrons created by the ionization after de-beaming (Reaction 8)}\n"
+    "    kfactReaction7=0.0; {factor multiplying the rate coefficient of Reaction 7 (Eq. 59); 0 turns it off}\n"
+    "    kturnmax=1e12;      {1/s, cap on the turning point rate coefficient (Eq. 55)}\n"
+    "    Qbeamext=0.0;       {W/m3, power deposited by an external electron beam (Reaction 10)}\n"
     "    beamdir_x=1.0;      {direction along which the ballistic groups travel}\n"
     "    beamdir_y=0.0;\n"
     "    beamdir_z=0.0;\n"
@@ -87,9 +102,103 @@ void write_model_chem_template(FILE **controlfile){
 }
 
 
+/* energy in eV lost by an electron of energy eps (eV) in the inelastic channel ch: the threshold, and, for the
+   ionization, the threshold plus the mean energy of the secondary, Eq. (28) (Section 2.3) */
+static double _Deltaeps(gl_t *gl, long ch, double eps){
+  double Deltaeps,X;
+  Deltaeps=_Deltaeps_inel_Hayashi(ch);
+  if (ch==HAYASHI_INEL_IZ){
+    X=0.5*(eps-Deltaeps)/gl->model.chem.epsOPB;
+    if (X>1e-8) Deltaeps+=gl->model.chem.epsOPB*log(1.0+X*X)/(2.0*atan(X));
+  }
+  return(Deltaeps);
+}
+
+
+/* mean energy in eV of the secondary of an ionization by an electron of energy eps (eV), Eq. (28) */
+static double _epssec(gl_t *gl, double eps){
+  return(_Deltaeps(gl,HAYASHI_INEL_IZ,eps)-_Deltaeps_inel_Hayashi(HAYASHI_INEL_IZ));
+}
+
+
+/* number of ionizations made by an isotropic electron of energy eps (eV) as it slows down, Eq. (41) */
+static double _Y(gl_t *gl, double eps){
+  return(max(0.0,eps-_Deltaeps_inel_Hayashi(HAYASHI_INEL_IZ))/gl->model.chem.epspair);
+}
+
+
+/* Y averaged over the energy of the secondary of an ionization by an electron of energy eps (eV), Eq. (45);
+   zero below 3 eps_iz */
+static double _Ybar(gl_t *gl, double eps){
+  double X,Xiz,epsiz,epsOPB;
+  epsiz=_Deltaeps_inel_Hayashi(HAYASHI_INEL_IZ);
+  epsOPB=gl->model.chem.epsOPB;
+  X=0.5*(eps-epsiz)/epsOPB;
+  Xiz=epsiz/epsOPB;
+  if (X<=Xiz) return(0.0);
+  return(epsOPB*log((1.0+X*X)/(1.0+Xiz*Xiz))/(2.0*gl->model.chem.epspair*atan(X))
+        -epsiz/gl->model.chem.epspair*(1.0-atan(Xiz)/atan(X)));
+}
+
+
+/* end energy in eV of an electron of energy eps (eV), Eq. (32): the lowest inelastic threshold is the
+   one of channel 0 */
+static double _epsend(gl_t *gl, double eps){
+  if (eps<_Deltaeps_inel_Hayashi(0)) return(eps);
+  return(gl->model.chem.epssub);
+}
+
+
+/* value of the table xtab at the energy eps in eV, interpolated linearly in ln(eps) and held constant
+   outside of the table */
+static double _xtab(double *xtab, double eps){
+  double t,f;
+  long n;
+  if (eps<=XTAB_EPSMIN) return(xtab[0]);
+  t=(log(eps)-xtab_lnmin)/xtab_dln;
+  if (t>=(double)(NXTAB-1)) return(xtab[NXTAB-1]);
+  n=(long)t;
+  f=t-(double)n;
+  return(xtab[n]+f*(xtab[n+1]-xtab[n]));
+}
+
+
+/* tables of Ecrit(eps)/N_Ar (Eqs. (11) and (12), with the loss of Eq. (28) for the ionization) and of
+   sigma_back/sigma_mom (Eqs. (15) and (88)) */
+static void build_tables(gl_t *gl){
+  long n,ch,it;
+  double eps,loss,ratio,lo,hi,zeta,g;
+  xtab_lnmin=log(XTAB_EPSMIN);
+  xtab_dln=(log(XTAB_EPSMAX)-xtab_lnmin)/(double)(NXTAB-1);
+  for (n=0; n<NXTAB; n++){
+    eps=exp(xtab_lnmin+(double)n*xtab_dln);
+    /* the friction F/N_Ar of Eq. (11) */
+    loss=0.0;
+    for (ch=0; ch<HAYASHI_NUMINEL; ch++) loss+=_sigma_inel_Hayashi(ch,eps)*_Deltaeps(gl,ch,eps);
+    xtab_EcritN[n]=loss;
+    /* the screening parameter zeta of Eq. (15), by bisection, sigma_mom/sigma_tot decreasing from 1 at zeta=0 */
+    ratio=_sigma_el_Hayashi(eps)/_sigma_tot_Hayashi(eps);
+    zeta=0.0;
+    if (ratio<1.0){
+      lo=0.0;
+      hi=1.0-1e-12;
+      for (it=0; it<100; it++){
+        zeta=0.5*(lo+hi);
+        g=(1.0-zeta)/(2.0*zeta*zeta)*((1.0+zeta)*log((1.0+zeta)/(1.0-zeta))-2.0*zeta);
+        if (g>ratio) lo=zeta; else hi=zeta;
+      }
+      zeta=0.5*(lo+hi);
+    }
+    if (zeta<1e-3) xtab_back[n]=0.5;
+      else xtab_back[n]=zeta*zeta/((1.0+zeta)*log((1.0+zeta)/(1.0-zeta))-2.0*zeta);
+  }
+  /* Ecrit(eps) is the maximum of the friction at the energies above eps, Eq. (12) */
+  for (n=NXTAB-2; n>=0; n--) xtab_EcritN[n]=max(xtab_EcritN[n],xtab_EcritN[n+1]);
+}
+
+
 static void find_group_geometry(gl_t *gl){
-  long j;
-  double epsmax;
+  long j,jj;
   gl_model_chem_t *chem;
 
   chem=&(gl->model.chem);
@@ -100,7 +209,7 @@ static void find_group_geometry(gl_t *gl){
     chem->phimid[j]=0.5*(chem->philo[j]+chem->phihi[j]);
     chem->Deltaphi[j]=chem->phihi[j]-chem->philo[j];
   }
-  /* r_j is the width of the adjacent less energetic window over the one of group j (App. A);
+  /* r_j is the width of the adjacent less energetic window over the one of group j (App. D);
      group 1 has no such window and r[1] is not used */
   chem->r[1]=1.0;
   for (j=2; j<nb; j++) chem->r[j]=chem->Deltaphi[j-1]/chem->Deltaphi[j];
@@ -112,8 +221,17 @@ static void find_group_geometry(gl_t *gl){
   chem->Deltaphi[nb]=0.0;
   chem->r[nb]=0.0;
   chem->epsborn=1.5*kB*chem->Tborn/echarge;
-  /* max_eps sum_k sigma_k Deltaeps_k, so that Ecrit=N_Ar*lossmax in V/m (Eq. 10) */
-  chem->lossmax=_maxloss_Hayashi(&epsmax);
+  /* destination b' of the Coulomb drag (Section 2.6): the most energetic volumetric group whose window lies
+     entirely above the one of group b, that is b-1 for a volumetric group; 0 (the bulk) if there is none */
+  for (j=1; j<=nb; j++){
+    chem->coul_dest[j]=0;
+    for (jj=j-1; jj>=1; jj--){
+      if (chem->philo[jj]>=chem->phihi[j]) {
+        chem->coul_dest[j]=jj;
+        break;
+      }
+    }
+  }
 }
 
 
@@ -149,12 +267,18 @@ void read_model_chem_actions(char *actionname, char **argum, SOAP_codex_t *codex
     if (chem->epsemit<=0.0) SOAP_fatal_error(codex,"epsemit must be positive: the density of the emission group at the cathode is its flux divided by its speed.");
     find_double_var_from_codex(codex,"Tborn",&chem->Tborn);
     if (chem->Tborn<0.0) SOAP_fatal_error(codex,"Tborn must not be negative.");
-    find_double_var_from_codex(codex,"zeta",&chem->zeta);
-    if (chem->zeta<=0.0) SOAP_fatal_error(codex,"zeta must be positive.");
-    find_double_var_from_codex(codex,"EcritfactReaction7",&chem->EcritfactReaction7);
-    if (chem->EcritfactReaction7<1.0) SOAP_fatal_error(codex,"EcritfactReaction7 must be at least 1.");
-    find_double_var_from_codex(codex,"chi0",&chem->chi0);
-    if (chem->chi0<0.0 || chem->chi0>1.0) SOAP_fatal_error(codex,"chi0 must be within 0 and 1.");
+    find_double_var_from_codex(codex,"a",&chem->a);
+    if (chem->a<=0.0) SOAP_fatal_error(codex,"a must be positive.");
+    find_double_var_from_codex(codex,"q",&chem->q);
+    if (chem->q<=1.0) SOAP_fatal_error(codex,"q must be greater than 1.");
+    find_double_var_from_codex(codex,"epsOPB",&chem->epsOPB);
+    if (chem->epsOPB<=0.0) SOAP_fatal_error(codex,"epsOPB must be positive.");
+    find_double_var_from_codex(codex,"epspair",&chem->epspair);
+    if (chem->epspair<=0.0) SOAP_fatal_error(codex,"epspair must be positive.");
+    find_double_var_from_codex(codex,"epssub",&chem->epssub);
+    if (chem->epssub<0.0) SOAP_fatal_error(codex,"epssub must not be negative.");
+    find_double_var_from_codex(codex,"kfactReaction7",&chem->kfactReaction7);
+    if (chem->kfactReaction7<0.0) SOAP_fatal_error(codex,"kfactReaction7 must not be negative.");
     find_double_var_from_codex(codex,"kturnmax",&chem->kturnmax);
     if (chem->kturnmax<=0.0) SOAP_fatal_error(codex,"kturnmax must be positive.");
     find_double_var_from_codex(codex,"Qbeamext",&chem->Qbeamext);
@@ -183,6 +307,7 @@ void read_model_chem_actions(char *actionname, char **argum, SOAP_codex_t *codex
       }
     }
     find_group_geometry(gl);
+    build_tables(gl);
 
     SOAP_clean_added_vars(codex,numvarsinit);
     codex->ACTIONPROCESSED=TRUE;
@@ -191,7 +316,7 @@ void read_model_chem_actions(char *actionname, char **argum, SOAP_codex_t *codex
 
 
 /* destination weights g_j (j=0..nb, nonzero only for j=1..nb-1) of an electron born at phibirth,
-   and their derivatives with respect to phibirth, Eqs. (14)-(16); a birth above the window of
+   and their derivatives with respect to phibirth, Eqs. (17)-(19); a birth above the window of
    group 1 goes to group 1 and a birth below the window of group nb-1 goes to group nb-1 */
 static void find_g(gl_t *gl, double phibirth, double *g, double *dgdphibirth){
   long j,jA;
@@ -220,25 +345,47 @@ static void find_g(gl_t *gl, double phibirth, double *g, double *dgdphibirth){
 }
 
 
-/* runaway fraction, Eqs. (10)-(12), with the critical field Ecritfact*Ecrit, and its derivative
-   with respect to N_Ar; En is the component of E along beamdir; without ballistic electrons, no
-   electron runs away, and all of them are hence created in the bulk */
-static void find_frun_Ecritfact(gl_t *gl, double En, double NAr, double Ecritfact, double *frun, double *dfrundNAr){
-  double Ecrit,x;
+/* runaway fraction f_run(E,eps) of an isotropic electron of energy eps (eV), Eqs. (13)-(15), and its derivative
+   with respect to N_Ar; En is the component of E along beamdir, the field accelerating the groups where En<0;
+   without ballistic electrons, no electron runs away */
+void find_frun(gl_t *gl, double En, double NAr, double eps, double *frun, double *dfrundNAr){
+  double Ec,x,B,dBdNAr,beta,dbetadNAr,back,y;
   *frun=0.0;
   *dfrundNAr=0.0;
-  Ecrit=Ecritfact*gl->model.chem.lossmax*NAr;
-  if (gl->model.chem.BALLISTIC && NAr>0.0 && -En>Ecrit){
-    x=(-En-Ecrit)/(gl->model.chem.zeta*Ecrit);
-    *frun=1.0-exp(-x);
-    *dfrundNAr=-exp(-x)*(-En)/(gl->model.chem.zeta*Ecrit*NAr);
+  if (!gl->model.chem.BALLISTIC || NAr<=0.0) return;
+  Ec=NAr*_xtab(xtab_EcritN,eps);
+  if (-En<=Ec) return;
+  /* bracket of Eq. (13); Ec is proportional to N_Ar, so that dx/dN_Ar=x*(-En)/((-En-Ec)*N_Ar) */
+  x=gl->model.chem.a*Ec/(-En-Ec);
+  B=1.0/(1.0+pow(x,gl->model.chem.q));
+  dBdNAr=-gl->model.chem.q*pow(x,gl->model.chem.q-1.0)*sqr(B)*x*(-En)/((-En-Ec)*NAr);
+  /* direction factor beta of Eq. (14), 1 for an electron at rest */
+  beta=1.0;
+  dbetadNAr=0.0;
+  if (eps>0.0){
+    back=_xtab(xtab_back,eps);
+    y=2.0*NAr*_sigma_el_Hayashi(eps)*eps/(-En);
+    beta=1.0-back*(1.0-exp(-y));
+    dbetadNAr=-back*exp(-y)*y/NAr;
   }
+  *frun=beta*B;
+  *dfrundNAr=dbetadNAr*B+beta*dBdNAr;
 }
 
 
-/* runaway fraction of an electron liberated at rest, Eqs. (10)-(12) */
-void find_frun(gl_t *gl, double En, double NAr, double *frun, double *dfrundNAr){
-  find_frun_Ecritfact(gl, En, NAr, 1.0, frun, dfrundNAr);
+/* partition coefficients f_j (j=0..nb) of an isotropic electron of energy eps (eV) at the potential phi,
+   Eqs. (16) and (20), and their derivatives with respect to N_Ar */
+static void find_f(gl_t *gl, double En, double NAr, double phi, double eps, double *f, double *dfdNAr){
+  long j;
+  double frun,dfrundNAr,g[nb+1],dgdphi[nb+1];
+  find_frun(gl, En, NAr, eps, &frun, &dfrundNAr);
+  find_g(gl, phi-eps, g, dgdphi);
+  for (j=1; j<=nb; j++){
+    f[j]=frun*g[j];
+    dfdNAr[j]=dfrundNAr*g[j];
+  }
+  f[0]=1.0-frun;
+  dfdNAr[0]=-dfrundNAr;
 }
 
 
@@ -274,18 +421,8 @@ double _k1(double Te, double *dk1dTe){
 }
 
 
-/* reduced mobility mu_e*N of the bulk electrons in argon in 1/(m V s), given by the transport module,
-   and its derivative with respect to Te */
-double _mueN(gl_t *gl, double Te, double *dmueNdTe){
-  double dTe;
-  dTe=1e-6*Te;
-  *dmueNdTe=(_mueNk_from_Te(gl,specAr,Te+dTe)-_mueNk_from_Te(gl,specAr,Te-dTe))/(2.0*dTe);
-  return(_mueNk_from_Te(gl,specAr,Te));
-}
-
-
 /* mobility of the argon ions in m2/(V s), given by the transport module and corrected for the
-   electric field with adjust_muk_for_Ek_effect(), as in the fluid module, and, if JACOBIAN is TRUE, 
+   electric field with adjust_muk_for_Ek_effect(), as in the fluid module, and, if JACOBIAN is TRUE,
    its derivatives with respect to NAr, NAr+ and T; Emag in V/m */
 static double _muArplus(gl_t *gl, spec_t rhok, double T, double Te, double Emag, bool JACOBIAN,
                         double *dmudNAr, double *dmudNArp, double *dmudT){
@@ -345,6 +482,33 @@ void find_k2(gl_t *gl, spec_t rhok, double T, double Te, double Emag, bool JACOB
 }
 
 
+/* rate coefficient in m3/s of Reaction 7 summed over the destination groups, kfactReaction7*f_run(E,epsbar)*
+   sigma_mom(epsbar)*qbar, Eqs. (58) and (59), with epsbar=1.5*kB*Te, and its derivative with respect to N_Ar */
+static double _k7(gl_t *gl, double En, double NAr, double Te, double *dk7dNAr){
+  double epsbar,frun,dfrundNAr,c;
+  epsbar=1.5*kB*Te/echarge;
+  find_frun(gl, En, NAr, epsbar, &frun, &dfrundNAr);
+  c=gl->model.chem.kfactReaction7*_sigma_el_Hayashi(epsbar)*sqrt(8.0*kB*Te/(pi*emass));
+  *dk7dNAr=c*dfrundNAr;
+  return(c*frun);
+}
+
+
+/* stopping cross-section S_ee in J m2 of an electron of energy eps (eV) in bulk electrons of density N0 (1/m3)
+   and temperature Te (K), Eqs. (47)-(49) */
+static double _See(double eps, double Te, double N0){
+  double TeeV,w,G,lnLambda;
+  if (eps<=0.0 || N0<=0.0 || Te<=0.0) return(0.0);
+  TeeV=kB*Te/echarge;
+  w=eps/TeeV;
+  G=erf(sqrt(w))-4.0/sqrt(pi)*sqrt(w)*exp(-w);
+  if (G<=0.0) return(0.0);
+  lnLambda=23.0-log(sqrt(N0*1e-6)*pow(TeeV,-1.5));
+  if (lnLambda<=0.0) return(0.0);
+  return(sqr(sqr(echarge))*lnLambda*G/(8.0*pi*sqr(epsilon0)*eps*echarge));
+}
+
+
 /* adds one contribution to an element of the Jacobian; as in chem_share.c,
    only the negative contributions are kept unless TEST is defined */
 static inline void add_to_dW_term(double *dW, double term){
@@ -356,63 +520,152 @@ static inline void add_to_dW_term(double *dW, double term){
 }
 
 
-/* the following add the contributions of a rate of progress omega (in 1/(m3 s))
-   to W (kg/(m3 s)), dWdrhok (1/s) and dWdTe (kg/(m3 s K)); nu is the number of
-   particles of species spec formed (nu>0) or destroyed (nu<0) per event,
-   domegadN is the derivative of nu*omega with respect to the number density of species col,
-   and domegadTe its derivative with respect to Te */
+/* a rate of progress omega in 1/(m3 s) and its derivatives with respect to the number density of
+   at most numratecol species, to T and to Te */
+#define numratecol 4
+typedef struct {
+  double omega,dT,dTe;
+  long numcol,col[numratecol];
+  double dN[numratecol];
+} rate_t;
 
+
+/* the sums of the products of the reactions: W (kg/(m3 s)) with dWdrhok (1/s), dWdT and dWdTe, and Q (W/m3) with
+   dQdN (J/s), dQdT and dQdTe */
+typedef struct {
+  bool JACOBIAN;
+  spec_t W,dWdT,dWdTe;
+  spec2_t dWdrhok;
+  double Q[numQballistic],dQdT[numQballistic],dQdTe[numQballistic];
+  spec_t dQdN[numQballistic];
 #ifdef TEST
-/* largest rate added to W, used to check the conservation of mass and charge */
-static __thread double nuomegamax;
+  double nuomegamax;   /* largest rate added to W, used to check the conservation of mass and charge */
 #endif
-
-static inline void add_W(spec_t W, long spec, double nuomega){
-  W[spec]+=_m(spec)*nuomega;
-#ifdef TEST
-  nuomegamax=max(nuomegamax,fabs(nuomega));
-#endif
-}
-
-static inline void add_dW(spec2_t dWdrhok, long spec, long col, double dnuomegadN){
-  add_to_dW_term(&(dWdrhok[spec][col]),_m(spec)*dnuomegadN/_m(col));
-}
-
-static inline void add_dWdTe(spec_t dWdTe, long spec, double dnuomegadTe){
-  add_to_dW_term(&(dWdTe[spec]),_m(spec)*dnuomegadTe);
-}
-
-static inline void add_dWdT(spec_t dWdT, long spec, double dnuomegadT){
-  add_to_dW_term(&(dWdT[spec]),_m(spec)*dnuomegadT);
-}
+} sum_t;
 
 
-/* source terms of Eqs. (36), (38) and of the argon ions (Table 1), and, if JACOBIAN is TRUE,
-   their Jacobian with respect to rhok, T and Te */
-static void find_W_dW_parent2026(np_t np, gl_t *gl, spec_t rhok, double T, double Te, bool JACOBIAN,
-                                 spec_t W, spec2_t dWdrhok, spec_t dWdT, spec_t dWdTe){
-  long k,s,j,b,dim,ch;
-  spec_t N;
-  EXM_vec3D_t E;
-  double phi,Emag,En,NAr,NArp,Nheavy,frun,dfrundNAr,frun7,dfrun7dNAr;
-  double f[nb+1],dfdNAr[nb+1],gloc[nb+1],dgloc[nb+1],g[nb+1],dgdphi[nb+1];
-  double omega,k1,dk1dTe,k2,dk2dNAr,dk2dNArp,dk2dT,krun,dkrundNAr,dkrundTe,mueN,dmueNdTe,phibirth;
-  double eps,V,sigma,chi,c,dcdNAr,nu,dnudNAr,kturn,k8,domegadNAr,domegadNArp;
-
-  for (k=0; k<ns; k++) {
-    W[k]=0.0;
-    N[k]=rhok[k]/_m(k);
+/* sets rate to c*N[k1]*N[k2], or to c*N[k1] if k2<0 */
+static void set_rate(rate_t *rate, double c, spec_t N, long k1, long k2){
+  rate->dT=0.0;
+  rate->dTe=0.0;
+  rate->col[0]=k1;
+  if (k2<0){
+    rate->omega=c*N[k1];
+    rate->numcol=1;
+    rate->dN[0]=c;
+  } else {
+    rate->omega=c*N[k1]*N[k2];
+    rate->numcol=2;
+    rate->col[1]=k2;
+    rate->dN[0]=c*N[k2];
+    rate->dN[1]=c*N[k1];
   }
-#ifdef TEST
-  nuomegamax=0.0;
-#endif
-  if (JACOBIAN){
-    for (k=0; k<ns; k++){
-      dWdT[k]=0.0;
-      dWdTe[k]=0.0;
-      for (s=0; s<ns; s++) dWdrhok[k][s]=0.0;
+}
+
+
+/* adds to the derivatives of rate with respect to the number density of species k */
+static void add_to_rate_dN(rate_t *rate, long k, double dN){
+  long cnt;
+  for (cnt=0; cnt<rate->numcol; cnt++){
+    if (rate->col[cnt]==k) {
+      rate->dN[cnt]+=dN;
+      return;
     }
   }
+  if (rate->numcol>=numratecol) fatal_error("Too many columns in add_to_rate_dN().");
+  rate->col[rate->numcol]=k;
+  rate->dN[rate->numcol]=dN;
+  rate->numcol++;
+}
+
+
+/* adds to W the species spec formed (nu>0) or destroyed (nu<0) nu times per event of rate; dnudNAr and dnudTe
+   are the derivatives of nu with respect to N_Ar and Te */
+static void add_W(sum_t *sum, long spec, double nu, double dnudNAr, double dnudTe, rate_t *rate){
+  long cnt;
+  if (nu==0.0 && dnudNAr==0.0 && dnudTe==0.0) return;
+  sum->W[spec]+=_m(spec)*nu*rate->omega;
+#ifdef TEST
+  sum->nuomegamax=max(sum->nuomegamax,fabs(nu*rate->omega));
+#endif
+  if (sum->JACOBIAN){
+    if (nu!=0.0){
+      for (cnt=0; cnt<rate->numcol; cnt++)
+        add_to_dW_term(&(sum->dWdrhok[spec][rate->col[cnt]]),_m(spec)*nu*rate->dN[cnt]/_m(rate->col[cnt]));
+      add_to_dW_term(&(sum->dWdT[spec]),_m(spec)*nu*rate->dT);
+      add_to_dW_term(&(sum->dWdTe[spec]),_m(spec)*nu*rate->dTe);
+    }
+    if (dnudNAr!=0.0) add_to_dW_term(&(sum->dWdrhok[spec][specAr]),_m(spec)*dnudNAr*rate->omega/_m(specAr));
+    if (dnudTe!=0.0) add_to_dW_term(&(sum->dWdTe[spec]),_m(spec)*dnudTe*rate->omega);
+  }
+}
+
+
+/* adds to Q[n] the energy e (J) per event of rate; dedNAr and dedTe are the derivatives of e with respect to
+   N_Ar and Te */
+static void add_Q(sum_t *sum, long n, double e, double dedNAr, double dedTe, rate_t *rate){
+  long cnt;
+  sum->Q[n]+=e*rate->omega;
+  if (sum->JACOBIAN){
+    for (cnt=0; cnt<rate->numcol; cnt++) sum->dQdN[n][rate->col[cnt]]+=e*rate->dN[cnt];
+    sum->dQdN[n][specAr]+=dedNAr*rate->omega;
+    sum->dQdT[n]+=e*rate->dT;
+    sum->dQdTe[n]+=e*rate->dTe+dedTe*rate->omega;
+  }
+}
+
+
+/* adds the products of an electron of energy eps (eV) liberated nu times per event of rate, partitioned with
+   the coefficients f of find_f(), and the energy it brings to the bulk and to the groups */
+static void add_liberated_electron(gl_t *gl, sum_t *sum, double eps, double *f, double *dfdNAr,
+                                   double nu, double dnudNAr, rate_t *rate){
+  long j;
+  for (j=0; j<nb; j++) add_W(sum, j, nu*f[j], dnudNAr*f[j]+nu*dfdNAr[j], 0.0, rate);
+  add_Q(sum, QB_BULKGAIN, nu*f[0]*eps*echarge, (dnudNAr*f[0]+nu*dfdNAr[0])*eps*echarge, 0.0, rate);
+  add_Q(sum, QB_GROUPGAIN, nu*(1.0-f[0])*eps*echarge, (dnudNAr*(1.0-f[0])-nu*dfdNAr[0])*eps*echarge, 0.0, rate);
+}
+
+
+/* Reaction 8: Y ionizations per event of rate, whose electrons are created with epssub and partitioned with fsub;
+   dYdNAr is the derivative of Y with respect to N_Ar; the energy of the electrons that join the bulk is
+   the one of Eq. (46) and of the second line of Eq. (53) */
+static void add_Reaction8(gl_t *gl, sum_t *sum, double *fsub, double *dfsubdNAr, double Y, double dYdNAr, rate_t *rate){
+  if (!REACTION8 || (Y==0.0 && dYdNAr==0.0)) return;
+  add_W(sum, specAr, -Y, -dYdNAr, 0.0, rate);
+  add_W(sum, specArplus, Y, dYdNAr, 0.0, rate);
+  add_liberated_electron(gl, sum, gl->model.chem.epssub, fsub, dfsubdNAr, Y, dYdNAr, rate);
+}
+
+
+/* source terms of the species, Eqs. (81)-(83) and of the argon ions (Table 1), and energy source terms Q
+   (see chem.hh), and, if JACOBIAN is TRUE, their derivatives with respect to rhok (W) or Nk (Q), T and Te */
+static void find_W_Q_parent2026(np_t np, gl_t *gl, spec_t rhok, double T, double Te, sum_t *sum){
+  long k,s,j,b,bp,dim,ch,n;
+  spec_t N;
+  EXM_vec3D_t E;
+  rate_t rate;
+  double phi,Emag,En,NAr,NArp,Nheavy,epsborn,epssub,eps,V,sigma,Deltaeps,epsres,chi,frunres,dfrunresdNAr,kept;
+  double fborn[nb+1],dfborndNAr[nb+1],fsub[nb+1],dfsubdNAr[nb+1],f[nb+1],dfdNAr[nb+1],fsec[nb+1],dfsecdNAr[nb+1];
+  double g[nb+1],dgdphi[nb+1];
+  double k1,dk1dTe,k2,dk2dNAr,dk2dNArp,dk2dT,k10,k7,dk7dNAr,dk7dTe,kturn,epssec,epsbar;
+  double See,Seep,Seem,dTe,epsbp,Deltaepsc,c,dummy;
+
+  for (k=0; k<ns; k++) {
+    sum->W[k]=0.0;
+    sum->dWdT[k]=0.0;
+    sum->dWdTe[k]=0.0;
+    for (s=0; s<ns; s++) sum->dWdrhok[k][s]=0.0;
+    N[k]=rhok[k]/_m(k);
+  }
+  for (n=0; n<numQballistic; n++){
+    sum->Q[n]=0.0;
+    sum->dQdT[n]=0.0;
+    sum->dQdTe[n]=0.0;
+    for (k=0; k<ns; k++) sum->dQdN[n][k]=0.0;
+  }
+#ifdef TEST
+  sum->nuomegamax=0.0;
+#endif
 
   NAr=N[specAr];
   NArp=N[specArplus];
@@ -426,230 +679,186 @@ static void find_W_dW_parent2026(np_t np, gl_t *gl, spec_t rhok, double T, doubl
     En+=E[dim]*gl->model.chem.beamdir[dim];
   }
   Emag=sqrt(Emag);
+  epsborn=gl->model.chem.epsborn;
+  epssub=gl->model.chem.epssub;
 
-  /* partition coefficients f_j of an electron liberated at rest, Eqs. (13)-(17) */
-  find_frun(gl, En, NAr, &frun, &dfrundNAr);
-  find_g(gl, phi, gloc, dgloc);
-  for (j=0; j<=nb; j++){
-    f[j]=frun*gloc[j];
-    dfdNAr[j]=dfrundNAr*gloc[j];
-  }
-  f[0]=1.0-frun;
-  dfdNAr[0]=-dfrundNAr;
+  /* partition coefficients of the electrons liberated with epsborn (Reactions 1, 2 and 10) and with
+     epssub (Reaction 8), Eqs. (13)-(20) */
+  find_f(gl, En, NAr, phi, epsborn, fborn, dfborndNAr);
+  find_f(gl, En, NAr, phi, epssub, fsub, dfsubdNAr);
 
-  /* Reaction 1: e0 + Ar -> Ar+ + e0 + e_j, rate coefficient f_j*k1 */
+  /* Reaction 1: e0 + Ar -> Ar+ + e0 + e_j, rate coefficient f_j(E,epsborn)*k1; the energy of the share
+     f_run(E,epsborn) leaves the bulk, Eq. (21) */
   if (REACTION1){
     k1=_k1(Te,&dk1dTe);
-    omega=k1*N[speceminus]*NAr;
-    add_W(W,speceminus,-omega);
-    add_W(W,specAr,-omega);
-    add_W(W,specArplus,omega);
-    add_W(W,speceminus,omega);
-    for (j=0; j<nb; j++) add_W(W,j,f[j]*omega);
-    if (JACOBIAN){
-      /* reactant side */
-      for (s=0; s<2; s++){
-        if (s==0) k=speceminus; else k=specAr;
-        add_dW(dWdrhok,k,speceminus,-k1*NAr);
-        add_dW(dWdrhok,k,specAr,-k1*N[speceminus]);
-        add_dWdTe(dWdTe,k,-dk1dTe*N[speceminus]*NAr);
-      }
-      /* product side */
-      for (s=0; s<2; s++){
-        if (s==0) k=specArplus; else k=speceminus;
-        add_dW(dWdrhok,k,speceminus,k1*NAr);
-        add_dW(dWdrhok,k,specAr,k1*N[speceminus]);
-        add_dWdTe(dWdTe,k,dk1dTe*N[speceminus]*NAr);
-      }
-      for (j=0; j<nb; j++){
-        add_dW(dWdrhok,j,speceminus,f[j]*k1*NAr);
-        add_dW(dWdrhok,j,specAr,f[j]*k1*N[speceminus]);
-        add_dW(dWdrhok,j,specAr,dfdNAr[j]*omega);
-        add_dWdTe(dWdTe,j,f[j]*dk1dTe*N[speceminus]*NAr);
-      }
-    }
+    set_rate(&rate, k1, N, speceminus, specAr);
+    rate.dTe=dk1dTe*N[speceminus]*NAr;
+    add_W(sum, speceminus, -1.0, 0.0, 0.0, &rate);
+    add_W(sum, specAr, -1.0, 0.0, 0.0, &rate);
+    add_W(sum, specArplus, 1.0, 0.0, 0.0, &rate);
+    add_W(sum, speceminus, 1.0, 0.0, 0.0, &rate);
+    for (j=0; j<nb; j++) add_W(sum, j, fborn[j], dfborndNAr[j], 0.0, &rate);
+    add_Q(sum, QB_BULKLOSS, (1.0-fborn[0])*epsborn*echarge, -dfborndNAr[0]*epsborn*echarge, 0.0, &rate);
+    add_Q(sum, QB_GROUPGAIN, (1.0-fborn[0])*epsborn*echarge, -dfborndNAr[0]*epsborn*echarge, 0.0, &rate);
   }
 
-  /* Reaction 2: Ar+ + Ar -> Ar+ + Ar+ + e_j, rate coefficient f_j*k2 */
-  if (REACTION2){
-    find_k2(gl, rhok, T, Te, Emag, JACOBIAN, &k2, &dk2dNAr, &dk2dNArp, &dk2dT);
-    omega=k2*NArp*NAr;
-    add_W(W,specArplus,-omega);
-    add_W(W,specAr,-omega);
-    add_W(W,specArplus,2.0*omega);
-    for (j=0; j<nb; j++) add_W(W,j,f[j]*omega);
-    if (JACOBIAN && Nheavy>0.0){
-      /* reactant side */
-      for (s=0; s<2; s++){
-        if (s==0) k=specArplus; else k=specAr;
-        add_dW(dWdrhok,k,specArplus,-k2*NAr);
-        add_dW(dWdrhok,k,specAr,-k2*NArp);
-        add_dW(dWdrhok,k,specArplus,-dk2dNArp*NArp*NAr);
-        add_dW(dWdrhok,k,specAr,-dk2dNAr*NArp*NAr);
-        add_dWdT(dWdT,k,-dk2dT*NArp*NAr);
-      }
-      /* product side */
-      add_dW(dWdrhok,specArplus,specArplus,2.0*k2*NAr);
-      add_dW(dWdrhok,specArplus,specAr,2.0*k2*NArp);
-      add_dW(dWdrhok,specArplus,specArplus,2.0*dk2dNArp*NArp*NAr);
-      add_dW(dWdrhok,specArplus,specAr,2.0*dk2dNAr*NArp*NAr);
-      add_dWdT(dWdT,specArplus,2.0*dk2dT*NArp*NAr);
-      for (j=0; j<nb; j++){
-        add_dW(dWdrhok,j,specArplus,f[j]*k2*NAr);
-        add_dW(dWdrhok,j,specAr,f[j]*k2*NArp);
-        add_dW(dWdrhok,j,specArplus,f[j]*dk2dNArp*NArp*NAr);
-        add_dW(dWdrhok,j,specAr,f[j]*dk2dNAr*NArp*NAr);
-        add_dW(dWdrhok,j,specAr,dfdNAr[j]*omega);
-        add_dWdT(dWdT,j,f[j]*dk2dT*NArp*NAr);
-      }
-    }
+  /* Reaction 2: Ar+ + Ar -> Ar+ + Ar+ + e_j, rate coefficient f_j(E,epsborn)*k2; the energy of the electron
+     comes from outside of the electrons, Eq. (21) */
+  if (REACTION2 && Nheavy>0.0){
+    find_k2(gl, rhok, T, Te, Emag, sum->JACOBIAN, &k2, &dk2dNAr, &dk2dNArp, &dk2dT);
+    set_rate(&rate, k2, N, specArplus, specAr);
+    add_to_rate_dN(&rate, specArplus, dk2dNArp*NArp*NAr);
+    add_to_rate_dN(&rate, specAr, dk2dNAr*NArp*NAr);
+    rate.dT=dk2dT*NArp*NAr;
+    add_W(sum, specArplus, -1.0, 0.0, 0.0, &rate);
+    add_W(sum, specAr, -1.0, 0.0, 0.0, &rate);
+    add_W(sum, specArplus, 2.0, 0.0, 0.0, &rate);
+    add_liberated_electron(gl, sum, epsborn, fborn, dfborndNAr, 1.0, 0.0, &rate);
   }
 
-  /* Reactions 3 to 6, for every ballistic group b */
+  /* Reaction 10: Ar -> Ar+ + e_j, rate coefficient f_j(E,epsborn)*2.36e17*Qbeamext/N with N=NAr+NAr+ [parent2013] */
+  if (REACTION10 && gl->model.chem.Qbeamext>0.0 && Nheavy>0.0){
+    k10=2.36e17*gl->model.chem.Qbeamext/Nheavy;
+    set_rate(&rate, k10, N, specAr, -1);
+    /* omega=2.36e17*Qbeamext*NAr/(NAr+NAr+) */
+    rate.dN[0]=k10*NArp/Nheavy;
+    add_to_rate_dN(&rate, specArplus, -k10*NAr/Nheavy);
+    add_W(sum, specAr, -1.0, 0.0, 0.0, &rate);
+    add_W(sum, specArplus, 1.0, 0.0, 0.0, &rate);
+    add_liberated_electron(gl, sum, epsborn, fborn, dfborndNAr, 1.0, 0.0, &rate);
+  }
+
+  /* Reactions 3 to 6, 8 and 9, for every ballistic group b */
   for (b=1; b<=nb; b++){
     eps=_eps_group(gl,b,phi);
     V=sqrt(2.0*eps*echarge/emass);
 
-    /* Reaction 3: e_b + Ar -> e0 + Ar, rate coefficient f0*sigma_el*V_b */
-    if (REACTION3 && V>0.0){
-      c=f[0]*_sigma_el_Hayashi(eps)*V;
-      dcdNAr=dfdNAr[0]*_sigma_el_Hayashi(eps)*V;
-      omega=c*N[b]*NAr;
-      add_W(W,b,-omega);
-      add_W(W,speceminus,omega);
-      if (JACOBIAN){
-        add_dW(dWdrhok,b,b,-c*NAr);
-        add_dW(dWdrhok,b,specAr,-c*N[b]);
-        add_dW(dWdrhok,b,specAr,-dcdNAr*N[b]*NAr);
-        add_dW(dWdrhok,speceminus,b,c*NAr);
-        add_dW(dWdrhok,speceminus,specAr,c*N[b]);
-        add_dW(dWdrhok,speceminus,specAr,dcdNAr*N[b]*NAr);
+    if (V>0.0){
+      /* Reaction 3: e_b + Ar -> e0 + Ar, rate coefficient f0(E,eps_b)*sigma_mom*V_b, Eq. (37); the share f_run(E,eps_b)
+         stays in group b; the electron brings its end energy to the bulk, Eq. (39), and ionizes the gas through the first
+         term of Reaction 8, Eq. (42) */
+      if (REACTION3){
+        find_f(gl, En, NAr, phi, eps, f, dfdNAr);
+        set_rate(&rate, _sigma_el_Hayashi(eps)*V, N, b, specAr);
+        add_W(sum, b, -f[0], -dfdNAr[0], 0.0, &rate);
+        add_W(sum, speceminus, f[0], dfdNAr[0], 0.0, &rate);
+        add_Q(sum, QB_BULKGAIN, f[0]*_epsend(gl,eps)*echarge, dfdNAr[0]*_epsend(gl,eps)*echarge, 0.0, &rate);
+        add_Q(sum, QB_GROUPLOSS, f[0]*eps*echarge, dfdNAr[0]*eps*echarge, 0.0, &rate);
+        add_Reaction8(gl, sum, fsub, dfsubdNAr, _Y(gl,eps)*f[0], _Y(gl,eps)*dfdNAr[0], &rate);
       }
-    }
 
-    /* Reactions 4 and 5: e_b + Ar -> e_j + Ar*_k and e_b + Ar -> Ar+ + e_j + e_j',
-       rate coefficient sigma_k*V_b, the primary going to group j with the weight
-       chi_bk*g_j(phibirth_bk)+(1-chi_bk)*f_j and the secondary with the weight f_j */
-    for (ch=0; ch<HAYASHI_NUMINEL; ch++){
-      if (ch==HAYASHI_INEL_IZ && !REACTION5) continue;
-      if (ch!=HAYASHI_INEL_IZ && !REACTION4) continue;
-      sigma=_sigma_inel_Hayashi(ch,eps);
-      if (sigma<=0.0 || V<=0.0) continue;
-      chi=sqrt(max(0.0,1.0-_Deltaeps_inel_Hayashi(ch)/eps));
-      phibirth=_phibar(gl,b,phi)+_Deltaeps_inel_Hayashi(ch);
-      find_g(gl, phibirth, g, dgdphi);
-      c=sigma*V;
-      omega=c*N[b]*NAr;
-      add_W(W,b,-omega);
-      if (ch==HAYASHI_INEL_IZ){
-        add_W(W,specAr,-omega);
-        add_W(W,specArplus,omega);
-      }
-      for (j=0; j<nb; j++){
-        nu=chi*g[j]+(1.0-chi)*f[j];
-        if (ch==HAYASHI_INEL_IZ) nu+=f[j];
-        add_W(W,j,nu*omega);
-      }
-      if (JACOBIAN){
-        add_dW(dWdrhok,b,b,-c*NAr);
-        add_dW(dWdrhok,b,specAr,-c*N[b]);
+      /* Reactions 4 and 5: e_b + Ar -> e_j + Ar*_k and e_b + Ar -> Ar+ + e_j + e_j', rate coefficient sigma_k*V_b;
+         the primary loses Deltaeps_k, Eq. (28) for the ionization; the share chi_bk stays a beam and goes to
+         g_j(phibirth_bk), Eqs. (24) and (30); the share 1-chi_bk is partitioned with f_j(E,epsres), Eq. (38),
+         whose ballistic part goes to the same groups since phi-epsres=phibirth_bk; the secondary of Reaction 5
+         is partitioned with f_j(E,epssec), Eq. (31); the electrons that join the bulk bring their end energy,
+         Eqs. (33) and (39), and ionize the gas through the second and third terms of Reaction 8, Eqs. (43)
+         and (44) */
+      for (ch=0; ch<HAYASHI_NUMINEL; ch++){
+        if (ch==HAYASHI_INEL_IZ && !REACTION5) continue;
+        if (ch!=HAYASHI_INEL_IZ && !REACTION4) continue;
+        sigma=_sigma_inel_Hayashi(ch,eps);
+        if (sigma<=0.0) continue;
+        Deltaeps=_Deltaeps(gl,ch,eps);
+        epsres=max(0.0,eps-Deltaeps);
+        chi=sqrt(max(0.0,1.0-Deltaeps/eps));
+        find_frun(gl, En, NAr, epsres, &frunres, &dfrunresdNAr);
+        find_g(gl, phi-epsres, g, dgdphi);
+        kept=chi+(1.0-chi)*frunres;
+        set_rate(&rate, sigma*V, N, b, specAr);
+        add_W(sum, b, -1.0, 0.0, 0.0, &rate);
+        for (j=1; j<nb; j++) add_W(sum, j, kept*g[j], (1.0-chi)*dfrunresdNAr*g[j], 0.0, &rate);
+        add_W(sum, speceminus, (1.0-chi)*(1.0-frunres), -(1.0-chi)*dfrunresdNAr, 0.0, &rate);
+        add_Q(sum, QB_BULKGAIN, (1.0-chi)*(1.0-frunres)*_epsend(gl,epsres)*echarge,
+              -(1.0-chi)*dfrunresdNAr*_epsend(gl,epsres)*echarge, 0.0, &rate);
+        add_Reaction8(gl, sum, fsub, dfsubdNAr, _Y(gl,epsres)*(1.0-chi)*(1.0-frunres),
+                      -_Y(gl,epsres)*(1.0-chi)*dfrunresdNAr, &rate);
+        /* the energy the groups lose: eps_b less what the primary keeps in the groups */
+        Deltaepsc=(eps-kept*epsres)*echarge;
+        c=-(1.0-chi)*dfrunresdNAr*epsres*echarge;
         if (ch==HAYASHI_INEL_IZ){
-          add_dW(dWdrhok,specAr,b,-c*NAr);
-          add_dW(dWdrhok,specAr,specAr,-c*N[b]);
-          add_dW(dWdrhok,specArplus,b,c*NAr);
-          add_dW(dWdrhok,specArplus,specAr,c*N[b]);
+          add_W(sum, specAr, -1.0, 0.0, 0.0, &rate);
+          add_W(sum, specArplus, 1.0, 0.0, 0.0, &rate);
+          epssec=_epssec(gl,eps);
+          find_f(gl, En, NAr, phi, epssec, fsec, dfsecdNAr);
+          for (j=0; j<nb; j++) add_W(sum, j, fsec[j], dfsecdNAr[j], 0.0, &rate);
+          add_Q(sum, QB_BULKGAIN, fsec[0]*min(epssec,epssub)*echarge, dfsecdNAr[0]*min(epssec,epssub)*echarge, 0.0, &rate);
+          add_Reaction8(gl, sum, fsub, dfsubdNAr, _Ybar(gl,eps)*fsec[0], _Ybar(gl,eps)*dfsecdNAr[0], &rate);
+          /* the share of the secondary that the field collimates keeps its energy in the groups */
+          Deltaepsc-=(1.0-fsec[0])*epssec*echarge;
+          c+=dfsecdNAr[0]*epssec*echarge;
         }
-        for (j=0; j<nb; j++){
-          nu=chi*g[j]+(1.0-chi)*f[j];
-          dnudNAr=(1.0-chi)*dfdNAr[j];
-          if (nu!=0.0){
-            add_dW(dWdrhok,j,b,nu*c*NAr);
-            add_dW(dWdrhok,j,specAr,nu*c*N[b]);
+        add_Q(sum, QB_GROUPLOSS, Deltaepsc, c, 0.0, &rate);
+      }
+
+      /* Reaction 9: e_b + e0 -> e_b' + e0, rate coefficient V_b*S_ee/(eps_b-eps_b'), Eq. (51), with b' the bulk where
+         group b' has no energy; the bulk receives the energy of the drag, or the end energy of the electron, which then
+         ionizes the gas through the fourth term of Reaction 8, Eqs. (52) and (53) */
+      if (REACTION9 && N[speceminus]>0.0){
+        See=_See(eps,Te,N[speceminus]);
+        if (See>0.0){
+          bp=gl->model.chem.coul_dest[b];
+          Deltaeps=eps;
+          if (bp>0){
+            epsbp=_eps_group(gl,bp,phi);
+            if (epsbp>0.0 && eps-epsbp>0.0) Deltaeps=eps-epsbp;
+              else bp=0;
           }
-          if (dnudNAr!=0.0) add_dW(dWdrhok,j,specAr,dnudNAr*omega);
-          if (ch==HAYASHI_INEL_IZ){
-            /* the secondary electron */
-            if (f[j]!=0.0){
-              add_dW(dWdrhok,j,b,f[j]*c*NAr);
-              add_dW(dWdrhok,j,specAr,f[j]*c*N[b]);
-            }
-            if (dfdNAr[j]!=0.0) add_dW(dWdrhok,j,specAr,dfdNAr[j]*omega);
+          c=V/(Deltaeps*echarge);
+          set_rate(&rate, c*See, N, b, speceminus);
+          dTe=1e-4*Te;
+          Seep=_See(eps,Te+dTe,N[speceminus]);
+          Seem=_See(eps,Te-dTe,N[speceminus]);
+          rate.dTe=c*(Seep-Seem)/(2.0*dTe)*N[b]*N[speceminus];
+          add_W(sum, b, -1.0, 0.0, 0.0, &rate);
+          add_W(sum, specegroup(bp), 1.0, 0.0, 0.0, &rate);
+          if (bp>0){
+            add_Q(sum, QB_BULKGAIN, Deltaeps*echarge, 0.0, 0.0, &rate);
+          } else {
+            add_Q(sum, QB_BULKGAIN, _epsend(gl,eps)*echarge, 0.0, 0.0, &rate);
+            add_Reaction8(gl, sum, fsub, dfsubdNAr, _Y(gl,eps), 0.0, &rate);
           }
+          add_Q(sum, QB_GROUPLOSS, Deltaeps*echarge, 0.0, 0.0, &rate);
         }
       }
     }
 
-    /* Reaction 6: e_b -> e0, rate coefficient kturn_b of Eq. (32), capped by kturnmax;
+    /* Reaction 6: e_b -> e0, rate coefficient kturn_b of Eq. (55), capped by kturnmax;
        the field decelerates the group where En>0 since the electron charge is negative;
        a group at rest (eps<=0, level above the local potential) has no sink otherwise and is
        returned to the bulk at kturnmax whatever the field direction; the gain of the bulk is
        kept in the Jacobian although positive, so that the transfer is implicit on both sides:
-       otherwise the bulk would receive kturn*dt times what the group loses in one iteration */
-    if (REACTION6 && ((eps<gl->model.chem.epsborn && En>0.0) || eps<=0.0)){
+       otherwise the bulk would receive kturn*dt times what the group loses in one iteration;
+       the group gives the bulk its energy, Eq. (56) */
+    if (REACTION6 && ((eps<epsborn && En>0.0) || eps<=0.0)){
       if (V>0.0) kturn=min(gl->model.chem.kturnmax,echarge*En/(emass*V));
         else kturn=gl->model.chem.kturnmax;
-      omega=kturn*N[b];
-      add_W(W,b,-omega);
-      add_W(W,speceminus,omega);
-      if (JACOBIAN){
-        add_dW(dWdrhok,b,b,-kturn);
-        dWdrhok[speceminus][b]+=_m(speceminus)*kturn/_m(b);
-      }
+      set_rate(&rate, kturn, N, b, -1);
+      add_W(sum, b, -1.0, 0.0, 0.0, &rate);
+      sum->W[speceminus]+=_m(speceminus)*rate.omega;
+      if (sum->JACOBIAN) sum->dWdrhok[speceminus][b]+=_m(speceminus)*kturn/_m(b);
+      add_Q(sum, QB_BULKGAIN, eps*echarge, 0.0, 0.0, &rate);
+      add_Q(sum, QB_GROUPLOSS, eps*echarge, 0.0, 0.0, &rate);
     }
   }
 
-  /* Reaction 7: e0 + Ar -> e_j + Ar, rate coefficient chi0*g_j(phibirth_0)*frun7*|Ce|/(me*mueN),
-     with phibirth_0 from Eq. (35) and frun7 the runaway fraction with Ecrit7=EcritfactReaction7*Ecrit */
-  find_frun_Ecritfact(gl, En, NAr, gl->model.chem.EcritfactReaction7, &frun7, &dfrun7dNAr);
-  if (frun7>0.0){
-    mueN=_mueN(gl,Te,&dmueNdTe);
-    krun=gl->model.chem.chi0*frun7*echarge/(emass*mueN);
-    dkrundNAr=gl->model.chem.chi0*dfrun7dNAr*echarge/(emass*mueN);
-    phibirth=phi-1.5*kB*Te/echarge;
-    find_g(gl, phibirth, g, dgdphi);
-    omega=krun*N[speceminus]*NAr;
-    add_W(W,speceminus,-omega);
-    for (j=1; j<nb; j++) add_W(W,j,g[j]*omega);
-    if (JACOBIAN){
-      dkrundTe=-krun/mueN*dmueNdTe;
-      add_dW(dWdrhok,speceminus,speceminus,-krun*NAr);
-      add_dW(dWdrhok,speceminus,specAr,-krun*N[speceminus]);
-      add_dW(dWdrhok,speceminus,specAr,-dkrundNAr*N[speceminus]*NAr);
-      add_dWdTe(dWdTe,speceminus,-dkrundTe*N[speceminus]*NAr);
-      for (j=1; j<nb; j++){
-        if (g[j]!=0.0){
-          add_dW(dWdrhok,j,speceminus,g[j]*krun*NAr);
-          add_dW(dWdrhok,j,specAr,g[j]*krun*N[speceminus]);
-          add_dW(dWdrhok,j,specAr,g[j]*dkrundNAr*N[speceminus]*NAr);
-          add_dWdTe(dWdTe,j,g[j]*dkrundTe*N[speceminus]*NAr);
-        }
-        /* the birth potential depends on Te through Eq. (35) */
-        if (dgdphi[j]!=0.0) add_dWdTe(dWdTe,j,-dgdphi[j]*1.5*kB/echarge*omega);
-      }
-    }
-  }
-
-  /* Reaction 8: Ar -> Ar+ + e_j, rate coefficient f_j*2.36e17*Qbeamext/N with N=NAr+NAr+ [parent2013];
-     the electron is liberated at rest */
-  if (REACTION8 && gl->model.chem.Qbeamext>0.0 && Nheavy>0.0){
-    k8=2.36e17*gl->model.chem.Qbeamext/Nheavy;
-    omega=k8*NAr;
-    add_W(W,specAr,-omega);
-    add_W(W,specArplus,omega);
-    for (j=0; j<nb; j++) add_W(W,j,f[j]*omega);
-    if (JACOBIAN){
-      /* omega=2.36e17*Qbeamext*NAr/(NAr+NAr+) */
-      domegadNAr=k8*NArp/Nheavy;
-      domegadNArp=-k8*NAr/Nheavy;
-      add_dW(dWdrhok,specAr,specAr,-domegadNAr);
-      add_dW(dWdrhok,specAr,specArplus,-domegadNArp);
-      add_dW(dWdrhok,specArplus,specAr,domegadNAr);
-      add_dW(dWdrhok,specArplus,specArplus,domegadNArp);
-      for (j=0; j<nb; j++){
-        add_dW(dWdrhok,j,specAr,f[j]*domegadNAr);
-        add_dW(dWdrhok,j,specArplus,f[j]*domegadNArp);
-        add_dW(dWdrhok,j,specAr,dfdNAr[j]*omega);
-      }
+  /* Reaction 7: e0 + Ar -> e_j + Ar, rate coefficient g_j(phibirth_0)*k7, Eqs. (59) and (60), with
+     phibirth_0=phi-epsbar; the electrons take epsbar from the bulk to the groups, Eq. (61) */
+  if (REACTION7 && gl->model.chem.kfactReaction7>0.0){
+    k7=_k7(gl, En, NAr, Te, &dk7dNAr);
+    if (k7>0.0){
+      dTe=1e-4*Te;
+      dk7dTe=(_k7(gl, En, NAr, Te+dTe, &dummy)-_k7(gl, En, NAr, Te-dTe, &dummy))/(2.0*dTe);
+      epsbar=1.5*kB*Te/echarge;
+      find_g(gl, phi-epsbar, g, dgdphi);
+      set_rate(&rate, k7, N, speceminus, specAr);
+      add_to_rate_dN(&rate, specAr, dk7dNAr*N[speceminus]*NAr);
+      rate.dTe=dk7dTe*N[speceminus]*NAr;
+      add_W(sum, speceminus, -1.0, 0.0, 0.0, &rate);
+      /* the birth potential depends on Te through Eq. (60) */
+      for (j=1; j<nb; j++) add_W(sum, j, g[j], 0.0, -dgdphi[j]*1.5*kB/echarge, &rate);
+      add_Q(sum, QB_BULKLOSS, epsbar*echarge, 0.0, 1.5*kB, &rate);
+      add_Q(sum, QB_GROUPGAIN, epsbar*echarge, 0.0, 1.5*kB, &rate);
     }
   }
 
@@ -662,20 +871,22 @@ static void find_W_dW_parent2026(np_t np, gl_t *gl, spec_t rhok, double T, doubl
     summass=0.0;
     sumcharge=0.0;
     for (k=0; k<ns; k++){
-      summass+=W[k];
-      sumcharge+=W[k]/_m(k)*_C(k);
+      summass+=sum->W[k];
+      sumcharge+=sum->W[k]/_m(k)*_C(k);
     }
-    if (fabs(summass)>1e-6*nuomegamax*_m(specAr) || fabs(sumcharge)>1e-10*nuomegamax*echarge)
-      fatal_error("Mass or charge not conserved in find_W_dW_parent2026(): sum W=%E kg/m3s, sum W*C/m=%E C/m3s.",summass,sumcharge);
+    if (fabs(summass)>1e-6*sum->nuomegamax*_m(specAr) || fabs(sumcharge)>1e-10*sum->nuomegamax*echarge)
+      fatal_error("Mass or charge not conserved in find_W_Q_parent2026(): sum W=%E kg/m3s, sum W*C/m=%E C/m3s.",summass,sumcharge);
   }
 #endif
 }
 
 
 void find_W ( np_t np, gl_t *gl, spec_t rhok, double T, double Te, double Tv, double Estar, double Qbeam, spec_t W ) {
-  spec2_t dWdrhok;
-  spec_t dWdT,dWdTe;
-  find_W_dW_parent2026(np, gl, rhok, T, Te, FALSE, W, dWdrhok, dWdT, dWdTe);
+  long k;
+  sum_t sum;
+  sum.JACOBIAN=FALSE;
+  find_W_Q_parent2026(np, gl, rhok, T, Te, &sum);
+  for (k=0; k<ns; k++) W[k]=sum.W[k];
 }
 
 
@@ -683,151 +894,40 @@ void find_dW_dx ( np_t np, gl_t *gl, spec_t rhok, double T, double Te, double Tv
                   double Estar, double Qbeam,
                   spec2_t dWdrhok, spec_t dWdT, spec_t dWdTe, spec_t dWdTv, spec_t dWdQbeam ) {
   long k,s;
-  spec_t W;
+  sum_t sum;
+  sum.JACOBIAN=TRUE;
+  find_W_Q_parent2026(np, gl, rhok, T, Te, &sum);
   for (k=0; k<ns; k++){
-    dWdT[k]=0.0;
-    dWdTe[k]=0.0;
+    dWdT[k]=sum.dWdT[k];
+    dWdTe[k]=sum.dWdTe[k];
     dWdTv[k]=0.0;
     dWdQbeam[k]=0.0;
-    for (s=0; s<ns; s++) dWdrhok[k][s]=0.0;
+    for (s=0; s<ns; s++) dWdrhok[k][s]=sum.dWdrhok[k][s];
   }
-  find_W_dW_parent2026(np, gl, rhok, T, Te, TRUE, W, dWdrhok, dWdT, dWdTe);
 }
 
 
-/* energy source terms in W/m3 coming from the reactions of the ballistic electron model: Q[QB_BORN], Q[QB_BEAM] and Q[QB_RUN]
-   are the terms Qborn, Qbeam and Qrun of the bulk electron energy equation, Eqs. (41)-(43), and Q[QB_THRESHOLD]
-   is the energy the ballistic groups lose to the thresholds of the excitations and ionizations of Reactions 4 and 5;
+/* energy source terms in W/m3 coming from the reactions of the ballistic electron model (see chem.hh): the bulk
+   electron energy equation, Eq. (64), receives Q[QB_BULKGAIN]-Q[QB_BULKLOSS]; the kinetic energy of the groups is
+   not part of the total energy, which receives Q[QB_GROUPLOSS]-Q[QB_GROUPGAIN];
    if JACOBIAN is TRUE, dQdrhok, dQdT and dQdTe are their derivatives with respect to rhok, T and Te, not clipped */
 void find_Q_ballistic(np_t np, gl_t *gl, spec_t rhok, double T, double Te, bool JACOBIAN,
                        double *Q, spec_t *dQdrhok, double *dQdT, double *dQdTe){
-  long k,b,dim,ch,n;
-  spec_t N;
-  spec_t dQdN[numQballistic];
-  EXM_vec3D_t E;
-  double phi,Emag,En,NAr,NArp,Nheavy,frun,dfrundNAr,f0,df0dNAr,frun7,dfrun7dNAr;
-  double k1,dk1dTe,k2,dk2dNAr,dk2dNArp,dk2dT,eps,V,sigma,chi,c,dcdNAr,kturn,sumiz,R;
-  double mueN,dmueNdTe,krun,dkrundNAr,dkrundTe,ee,deedTe,epsborn,thres,k8;
-
+  long k,n;
+  sum_t sum;
+  sum.JACOBIAN=JACOBIAN;
+  find_W_Q_parent2026(np, gl, rhok, T, Te, &sum);
   for (n=0; n<numQballistic; n++){
-    Q[n]=0.0;
-    dQdT[n]=0.0;
-    dQdTe[n]=0.0;
-    for (k=0; k<ns; k++) dQdN[n][k]=0.0;
-  }
-  for (k=0; k<ns; k++) N[k]=rhok[k]/_m(k);
-  NAr=N[specAr];
-  NArp=N[specArplus];
-  Nheavy=NAr+NArp;
-  phi=_phi(np,gl);
-  find_E(np,gl,E);
-  Emag=0.0;
-  En=0.0;
-  for (dim=0; dim<3; dim++) {
-    Emag+=sqr(E[dim]);
-    En+=E[dim]*gl->model.chem.beamdir[dim];
-  }
-  Emag=sqrt(Emag);
-  find_frun(gl, En, NAr, &frun, &dfrundNAr);
-  f0=1.0-frun;
-  df0dNAr=-dfrundNAr;
-  epsborn=gl->model.chem.epsborn*echarge;
-
-  /* electrons liberated at rest by Reactions 1, 2, 5 and 8: the bracket of Eq. (41), R in 1/(m3 s) */
-  R=0.0;
-  if (REACTION1){
-    k1=_k1(Te,&dk1dTe);
-    R+=k1*N[speceminus]*NAr;
-    dQdN[QB_BORN][speceminus]+=f0*epsborn*k1*NAr;
-    dQdN[QB_BORN][specAr]+=f0*epsborn*k1*N[speceminus];
-    dQdTe[QB_BORN]+=f0*epsborn*dk1dTe*N[speceminus]*NAr;
-  }
-  if (REACTION2 && Nheavy>0.0){
-    find_k2(gl, rhok, T, Te, Emag, JACOBIAN, &k2, &dk2dNAr, &dk2dNArp, &dk2dT);
-    R+=k2*NArp*NAr;
-    dQdN[QB_BORN][specArplus]+=f0*epsborn*(k2*NAr+dk2dNArp*NArp*NAr);
-    dQdN[QB_BORN][specAr]+=f0*epsborn*(k2*NArp+dk2dNAr*NArp*NAr);
-    dQdT[QB_BORN]+=f0*epsborn*dk2dT*NArp*NAr;
-  }
-  if (REACTION8 && gl->model.chem.Qbeamext>0.0 && Nheavy>0.0){
-    k8=2.36e17*gl->model.chem.Qbeamext/Nheavy;
-    R+=k8*NAr;
-    dQdN[QB_BORN][specAr]+=f0*epsborn*k8*NArp/Nheavy;
-    dQdN[QB_BORN][specArplus]-=f0*epsborn*k8*NAr/Nheavy;
-  }
-
-  for (b=1; b<=nb; b++){
-    eps=_eps_group(gl,b,phi);
-    V=sqrt(2.0*eps*echarge/emass);
-
-    /* Reaction 3: the share f0 of the de-beamed electrons is thermalized in the bulk (Eq. (42)) */
-    if (REACTION3 && V>0.0){
-      c=f0*_sigma_el_Hayashi(eps)*eps*echarge*V;
-      dcdNAr=df0dNAr*_sigma_el_Hayashi(eps)*eps*echarge*V;
-      Q[QB_BEAM]+=c*N[b]*NAr;
-      dQdN[QB_BEAM][b]+=c*NAr;
-      dQdN[QB_BEAM][specAr]+=c*N[b]+dcdNAr*N[b]*NAr;
-    }
-
-    /* Reactions 4 and 5: the primary loses the threshold, and the share 1-chi of it gives
-       what it has left to the bulk (Eq. (42)); the secondary of Reaction 5 is born at rest */
-    sumiz=0.0;
-    for (ch=0; ch<HAYASHI_NUMINEL; ch++){
-      if (ch==HAYASHI_INEL_IZ && !REACTION5) continue;
-      if (ch!=HAYASHI_INEL_IZ && !REACTION4) continue;
-      sigma=_sigma_inel_Hayashi(ch,eps);
-      if (sigma<=0.0 || V<=0.0) continue;
-      chi=sqrt(max(0.0,1.0-_Deltaeps_inel_Hayashi(ch)/eps));
-      c=(1.0-chi)*sigma*max(0.0,eps-_Deltaeps_inel_Hayashi(ch))*echarge*V;
-      Q[QB_BEAM]+=c*N[b]*NAr;
-      dQdN[QB_BEAM][b]+=c*NAr;
-      dQdN[QB_BEAM][specAr]+=c*N[b];
-      thres=sigma*_Deltaeps_inel_Hayashi(ch)*echarge*V;
-      Q[QB_THRESHOLD]+=thres*N[b]*NAr;
-      dQdN[QB_THRESHOLD][b]+=thres*NAr;
-      dQdN[QB_THRESHOLD][specAr]+=thres*N[b];
-      if (ch==HAYASHI_INEL_IZ) sumiz=sigma*V;
-    }
-    R+=sumiz*N[b]*NAr;
-    dQdN[QB_BORN][b]+=f0*epsborn*sumiz*NAr;
-    dQdN[QB_BORN][specAr]+=f0*epsborn*sumiz*N[b];
-
-    /* Reaction 6: the group gives its kinetic energy to the bulk at the turning point (Eq. (42)) */
-    if (REACTION6 && ((eps<gl->model.chem.epsborn && En>0.0) || eps<=0.0)){
-      if (V>0.0) kturn=min(gl->model.chem.kturnmax,echarge*En/(emass*V));
-        else kturn=gl->model.chem.kturnmax;
-      Q[QB_BEAM]+=kturn*N[b]*eps*echarge;
-      dQdN[QB_BEAM][b]+=kturn*eps*echarge;
-    }
-  }
-  Q[QB_BORN]=f0*epsborn*R;
-  dQdN[QB_BORN][specAr]+=df0dNAr*epsborn*R;
-
-  /* Reaction 7: the runaway electrons take their thermal energy away from the bulk, Eq. (43);
-     frun7 is the runaway fraction with Ecrit7=EcritfactReaction7*Ecrit */
-  find_frun_Ecritfact(gl, En, NAr, gl->model.chem.EcritfactReaction7, &frun7, &dfrun7dNAr);
-  if (frun7>0.0){
-    mueN=_mueN(gl,Te,&dmueNdTe);
-    krun=gl->model.chem.chi0*frun7*echarge/(emass*mueN);
-    dkrundNAr=gl->model.chem.chi0*dfrun7dNAr*echarge/(emass*mueN);
-    dkrundTe=-krun/mueN*dmueNdTe;
-    ee=emass*_ee_from_Te(Te);
-    deedTe=emass*_dee_dTe_from_Te(Te);
-    Q[QB_RUN]=krun*N[speceminus]*NAr*ee;
-    dQdN[QB_RUN][speceminus]+=krun*NAr*ee;
-    dQdN[QB_RUN][specAr]+=(krun+dkrundNAr*NAr)*N[speceminus]*ee;
-    dQdTe[QB_RUN]+=N[speceminus]*NAr*(dkrundTe*ee+krun*deedTe);
-  }
-
-  if (JACOBIAN){
-    for (n=0; n<numQballistic; n++) for (k=0; k<ns; k++) dQdrhok[n][k]=dQdN[n][k]/_m(k);
+    Q[n]=sum.Q[n];
+    dQdT[n]=sum.dQdT[n];
+    dQdTe[n]=sum.dQdTe[n];
+    if (JACOBIAN) for (k=0; k<ns; k++) dQdrhok[n][k]=sum.dQdN[n][k]/_m(k);
   }
 }
 
 
 /* the energy exchanged by the bulk electrons in collisions is not given through Qei with this model:
-   it is given by the terms Qborn, Qbeam and Qrun of Eqs. (41)-(43) and by the relaxation term of the TEMODEL
-   of the fluid module */
+   it is given by find_Q_ballistic() and by the relaxation term of the TEMODEL of the fluid module */
 void find_Qei(np_t np, gl_t *gl, spec_t rhok, double Estar, double Te, double *Qei){
   *Qei=0.0;
 }

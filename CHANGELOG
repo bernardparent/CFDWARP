@@ -7,6 +7,87 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 24a
+  * the _Ar_Plasma_Ballistic_20s chemical solver follows the revised Birth-Potential paper (Parent
+    and Perry, revised version v48a): the runaway fraction f_run(E,eps) has the direction factor
+    beta and the constants a and q, with Ecrit(eps) from the friction that includes the energy of
+    the secondary (Ecrit/N=881 Td); each electron is partitioned at its own energy; the ionization
+    by a ballistic electron gives the secondary the mean energy of Opal et al.; Reaction 7 has the
+    rate of the paper; Reaction 8 (ionization after de-beaming) and Reaction 9 (Coulomb drag) are
+    added; the external electron beam becomes Reaction 10; the bulk electrons receive the energy
+    terms Qiz, Qcasc, Qscat, Qdeb, Qcoul, Qturn and Qrun of the paper; in the control file, zeta,
+    EcritfactReaction7 and chi0 are removed, and a, q, epsOPB, epspair, epssub and kfactReaction7
+    are added
+  * with ballistic electrons, the ballistic groups at a wall follow the beam direction rather than
+    the cathode/anode test: zero gradient where the beam goes toward the wall or along it, inflow
+    where the beam leaves the wall
+  * in /model/chem/_Ar_Plasma_Ballistic_20s/chem.c
+    - added _Deltaeps(): energy lost in an inelastic channel, with the secondary for the ionization
+    - added _epssec(): mean energy of the secondary of an ionization
+    - added _Y(): ionization yield of an electron that slows down
+    - added _Ybar(): ionization yield averaged over the energy of the secondary
+    - added _epsend(): energy an electron brings to the bulk once its cascade is over
+    - added _xtab(): interpolation in the tables of the electron energy
+    - added build_tables(): tables of Ecrit(eps)/N and of sigma_back/sigma_mom
+    - added find_f(): partition coefficients of an electron of a given energy
+    - added _k7(): rate coefficient of Reaction 7
+    - added _See(): Coulomb stopping cross-section
+    - added set_rate(): rate of progress of a reaction and its derivatives
+    - added add_to_rate_dN(): adds a derivative to a rate of progress
+    - added add_Q(): adds the energy carried by the products of a reaction
+    - added add_liberated_electron(): adds a liberated electron and the energy it brings
+    - added add_Reaction8(): adds the ionization after de-beaming
+    - added find_W_Q_parent2026(): source terms of the species and energy source terms, with
+      their Jacobian
+    - removed find_W_dW_parent2026(): the source terms of the species are now found together
+      with the energy source terms
+    - removed find_frun_Ecritfact(): Reaction 7 no longer has its own critical field
+    - removed _mueN(): Reaction 7 no longer uses the mobility
+    - removed add_dW(): the Jacobian of the species is now added with their source terms
+    - removed add_dWdT(): the Jacobian of the species is now added with their source terms
+    - removed add_dWdTe(): the Jacobian of the species is now added with their source terms
+    - in write_model_chem_template(), zeta, EcritfactReaction7 and chi0 are replaced by a, q,
+      epsOPB, epspair, epssub and kfactReaction7; kfactReaction7 is 0 by default, which turns
+      off Reaction 7
+    - in read_model_chem_actions(), the new parameters are read and the tables are built
+    - in find_group_geometry(), the destination of the Coulomb drag of each group is found
+    - in find_frun(), the runaway fraction depends on the energy of the electron, Eqs. (13)-(15)
+    - in add_W(), the products are given per event of a rate, with the Jacobian
+    - in find_W(), the source terms follow the revised paper
+    - in find_dW_dx(), the Jacobian follows the revised paper
+    - in find_Q_ballistic(), the energy source terms are those of the revised paper
+  * in /model/chem/_Ar_Plasma_Ballistic_20s/chem.hh, REACTION7, REACTION9 and REACTION10 are
+    added and REACTION8 is the ionization after de-beaming; the energy source terms are
+    QB_BULKGAIN, QB_BULKLOSS, QB_GROUPLOSS and QB_GROUPGAIN
+  * in /model/chem/_Ar_Plasma_Ballistic_20s/hayashi.c
+    - added _sigma_tot_Hayashi(): total elastic cross-section of Hayashi (1981)
+    - removed _maxloss_Hayashi(): Ecrit now depends on the energy and is tabulated in chem.c
+    - in _sigma_from_table(), the cross-section is extended by a power law above the last point
+  * in /model/chem/_Ar_Plasma_Ballistic_20s/hayashi.h, the declarations follow hayashi.c
+  * in /model/chem/_Ar_Plasma_Ballistic_20s/doc/report.tex, the partition of the electrons, the
+    reactions, the energy source terms and the control file parameters are those of the revised
+    paper, and the equation numbers are updated
+  * in /model/chem/_Ar_Plasma_Ballistic_20s/doc/all.bib, the references of the total elastic
+    cross-section, of the angular distribution and of the energy of the secondaries are added
+  * in /model/share/fluid_plasma_share.c
+    - added update_Nk_ballistic_groups_at_wall(): with BALLISTIC=TRUE, the ballistic groups at a wall
+      node follow the beam direction rather than the cathode/anode test: zero gradient where the beam
+      goes toward the wall or along it, inflow where the beam leaves the wall
+    - in add_Schem_ballistic(), the bulk electrons receive QB_BULKGAIN-QB_BULKLOSS and the total
+      energy QB_GROUPLOSS-QB_GROUPGAIN
+    - in add_dSchem_dU_ballistic(), the Jacobian of the new energy source terms is added
+    - the equation numbers in the comments are those of the revised paper
+  * in /model/share/fluid_plasma_share.h, the comment lists the new energy source terms and the new
+    function is declared
+  * in /model/fluid/_Navier-Stokes_plasma/fluid_bdry.c
+    - in update_bdry_wall(), with ballistic electrons, the ballistic groups at the wall are set from
+      the beam direction once the cathode or anode conditions are imposed; the equation numbers of
+      the absorbing wall are those of the revised paper
+  * in /model/fluid/_Favre-Reynolds_plasma/fluid_bdry.c
+    - in update_bdry_wall(), with ballistic electrons, the ballistic groups at the wall are set from
+      the beam direction once the cathode or anode conditions are imposed
+  * in /bin/ballisticargon.wrp, the parameters of the chemical solver are updated
+
 2026 DEC 23d
   * the warp2fluent tool couples CFDWARP and FLUENT through a link layer instead of a face: one
     FLUENT cell zone (-linkzone) centred on the CFDWARP plane that writes the interpolation file,

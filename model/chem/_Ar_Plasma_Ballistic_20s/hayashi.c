@@ -26,12 +26,15 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 /*
 Electron-argon cross-sections of the Hayashi database (M. Hayashi, NIFS-DATA-72, 2003),
 as exported from LXCat (www.lxcat.net) on 16 May 2026: the elastic momentum transfer
-cross-section, 25 excitation channels and the ionization channel.
+cross-section, 25 excitation channels and the ionization channel. The total elastic
+cross-section, which that database does not include, is the one of Hayashi's 1981 report
+(Table 3, column qt), as used in Section 2.1 of parent2026.
 
 The tables are the LXCat values unchanged: energies in eV, cross-sections in m2.
 Between two tabulated energies the cross-section is interpolated linearly. Below the
-first point it is zero for the inelastic channels (the first point is the threshold),
-and above the last point it is held at the last tabulated value.
+first point it is zero for the inelastic channels (the first point is the threshold).
+Above the last point it is extended by the power law through the last two points, or
+held at the last value if either of them is zero (Section 2.1 of parent2026).
 
 Inelastic channels are numbered k=0..HAYASHI_NUMINEL-1 in order of increasing threshold;
 the last one, k=HAYASHI_INEL_IZ, is the ionization.
@@ -64,6 +67,26 @@ static const double el_sigma[63]={
   3.590000e-20, 2.900000e-20, 2.540000e-20, 2.140000e-20, 1.910000e-20, 1.710000e-20,
   1.460000e-20, 1.120000e-20, 8.730000e-21, 7.130000e-21, 5.180000e-21, 3.970000e-21,
   3.150000e-21, 2.190000e-21, 1.610000e-21};
+
+/* E + Ar -> E + Ar, total elastic, Hayashi 1981 */
+static const double totel_eps[46]={
+  0.000000e+0, 1.000000e-2, 3.000000e-2, 1.000000e-1, 3.000000e-1, 1.000000e+0,
+  1.200000e+0, 1.500000e+0, 2.000000e+0, 2.500000e+0, 3.000000e+0, 4.000000e+0,
+  5.000000e+0, 6.000000e+0, 8.000000e+0, 1.000000e+1, 1.200000e+1, 1.500000e+1,
+  2.000000e+1, 2.500000e+1, 3.000000e+1, 4.000000e+1, 5.000000e+1, 6.000000e+1,
+  8.000000e+1, 1.000000e+2, 1.200000e+2, 1.500000e+2, 2.000000e+2, 2.500000e+2,
+  3.000000e+2, 4.000000e+2, 5.000000e+2, 6.000000e+2, 8.000000e+2, 1.000000e+3,
+  1.200000e+3, 1.500000e+3, 2.000000e+3, 2.500000e+3, 3.000000e+3, 4.000000e+3,
+  5.000000e+3, 6.000000e+3, 8.000000e+3, 1.000000e+4};
+static const double totel_sigma[46]={
+  1.000000e-19, 6.500000e-20, 4.100000e-20, 1.630000e-20, 2.300000e-21, 1.550000e-20,
+  1.880000e-20, 2.420000e-20, 3.350000e-20, 4.250000e-20, 5.200000e-20, 7.150000e-20,
+  9.100000e-20, 1.100000e-19, 1.540000e-19, 1.850000e-19, 2.100000e-19, 2.230000e-19,
+  2.070000e-19, 1.700000e-19, 1.370000e-19, 9.700000e-20, 7.700000e-20, 6.700000e-20,
+  5.400000e-20, 4.750000e-20, 4.350000e-20, 3.750000e-20, 3.100000e-20, 2.780000e-20,
+  2.500000e-20, 2.120000e-20, 1.890000e-20, 1.700000e-20, 1.460000e-20, 1.280000e-20,
+  1.150000e-20, 1.000000e-20, 8.400000e-21, 7.200000e-21, 6.400000e-21, 5.300000e-21,
+  4.500000e-21, 3.950000e-21, 3.100000e-21, 2.570000e-21};
 
 /* channel 0: E + Ar -> Ar*(11.55eV), excitation, threshold 11.55 eV */
 static const double inel00_eps[77]={
@@ -471,11 +494,18 @@ static const double *sigma_inel[HAYASHI_NUMINEL]={
   inel20_sigma, inel21_sigma, inel22_sigma, inel23_sigma, inel24_sigma,
   inel25_sigma};
 
-/* linear interpolation in a table of numpoints points with increasing energies */
+/* linear interpolation in a table of numpoints points with increasing energies; above the last point,
+   the power law through the last two points, or the last value if either of them is zero */
 static double _sigma_from_table(const double *eps_table, const double *sigma_table, long numpoints, double eps){
   long lo,hi,mid;
+  double s0,s1;
   if (eps<=eps_table[0]) return(sigma_table[0]);
-  if (eps>=eps_table[numpoints-1]) return(sigma_table[numpoints-1]);
+  if (eps>=eps_table[numpoints-1]) {
+    s0=sigma_table[numpoints-2];
+    s1=sigma_table[numpoints-1];
+    if (s0>0.0 && s1>0.0) return(s1*pow(eps/eps_table[numpoints-1],log(s1/s0)/log(eps_table[numpoints-1]/eps_table[numpoints-2])));
+    return(s1);
+  }
   lo=0;
   hi=numpoints-1;
   while (hi-lo>1){
@@ -492,6 +522,12 @@ double _sigma_el_Hayashi(double eps){
 }
 
 
+/* total elastic cross-section in m2 at the electron energy eps in eV */
+double _sigma_tot_Hayashi(double eps){
+  return(_sigma_from_table(totel_eps, totel_sigma, 46, eps));
+}
+
+
 /* cross-section in m2 of the inelastic channel k at the electron energy eps in eV */
 double _sigma_inel_Hayashi(long k, double eps){
   if (k<0 || k>=HAYASHI_NUMINEL) fatal_error("Inelastic channel k=%ld out of range in _sigma_inel_Hayashi().",k);
@@ -504,26 +540,4 @@ double _sigma_inel_Hayashi(long k, double eps){
 double _Deltaeps_inel_Hayashi(long k){
   if (k<0 || k>=HAYASHI_NUMINEL) fatal_error("Inelastic channel k=%ld out of range in _Deltaeps_inel_Hayashi().",k);
   return(Deltaeps_inel[k]);
-}
-
-
-/* maximum over the electron energy of sum_k sigma_k*Deltaeps_k in m2 eV, ionization included 
-   (the bracket of Eq. 10 of parent2026 divided by N_Ar); since every cross-section is piecewise linear 
-   in the energy, the maximum is attained at one of the tabulated energies */
-double _maxloss_Hayashi(double *epsmax){
-  long k,k2,i;
-  double loss,lossmax;
-  lossmax=0.0;
-  *epsmax=0.0;
-  for (k=0; k<HAYASHI_NUMINEL; k++){
-    for (i=0; i<numpoints_inel[k]; i++){
-      loss=0.0;
-      for (k2=0; k2<HAYASHI_NUMINEL; k2++) loss+=_sigma_inel_Hayashi(k2,eps_inel[k][i])*Deltaeps_inel[k2];
-      if (loss>lossmax){
-        lossmax=loss;
-        *epsmax=eps_inel[k][i];
-      }
-    }
-  }
-  return(lossmax);
 }

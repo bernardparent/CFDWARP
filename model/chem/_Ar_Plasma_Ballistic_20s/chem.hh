@@ -40,24 +40,28 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #define specArplus (nb+1)
 #define specAr (nb+2)
 
-/* reactions of the ballistic electron model, used by find_W() and by find_Q_ballistic() */
-#define REACTION1 TRUE  /* e0 + Ar -> Ar+ + e0 + e_j  (electron-impact ionization by the bulk) */
+/* reactions of the ballistic electron model (Table 1 of parent2026), used by find_W() and by find_Q_ballistic() */
+#define REACTION1 TRUE  /* e0 + Ar -> Ar+ + e0 + e_j  (bulk ionization) */
 #define REACTION2 TRUE  /* Ar+ + Ar -> Ar+ + Ar+ + e_j  (ion-impact ionization) */
 #define REACTION3 TRUE  /* e_b + Ar -> e0 + Ar  (elastic de-beaming) */
-#define REACTION4 TRUE  /* e_b + Ar -> e_j + Ar*_k  (excitation cascade and scattering) */
-#define REACTION5 TRUE  /* e_b + Ar -> Ar+ + e_j + e_j'  (ionization cascade and scattering) */
+#define REACTION4 TRUE  /* e_b + Ar -> e_j + Ar*_k  (beam excitation) */
+#define REACTION5 TRUE  /* e_b + Ar -> Ar+ + e_j + e_j'  (beam ionization) */
 #define REACTION6 TRUE  /* e_b -> e0  (turning point) */
-#define REACTION8 TRUE  /* Ar -> Ar+ + e_j  (ionization by an external electron beam) */
+#define REACTION7 TRUE  /* e0 + Ar -> e_j + Ar  (thermal runaway) */
+#define REACTION8 TRUE  /* e_b + Ar -> Ar+ + e_b + e_j  (ionization after de-beaming) */
+#define REACTION9 TRUE  /* e_b + e0 -> e_j + e0  (Coulomb drag) */
+#define REACTION10 TRUE /* Ar -> Ar+ + e_j  (ionization by an external electron beam, not part of Table 1) */
 
 #define HAYASHI_NUMINEL 26  /* 25 excitation channels and 1 ionization channel */
 #define HAYASHI_INEL_IZ 25  /* the ionization channel */
 
-/* energy source terms given by find_Q_ballistic() to model/share/fluid_plasma_share.c */
+/* energy source terms given by find_Q_ballistic() to model/share/fluid_plasma_share.c, in W/m3:
+   the bulk electrons receive QB_BULKGAIN-QB_BULKLOSS and the total energy QB_GROUPLOSS-QB_GROUPGAIN */
 #define numQballistic 4
-#define QB_BORN 0
-#define QB_BEAM 1
-#define QB_RUN 2
-#define QB_THRESHOLD 3
+#define QB_BULKGAIN 0   /* heating of the bulk electrons, Eqs. (21), (33), (39), (46), (53) and (56) */
+#define QB_BULKLOSS 1   /* energy the bulk electrons lose to the ballistic groups, Eqs. (21) and (61) */
+#define QB_GROUPLOSS 2  /* energy the ballistic groups lose in collisions and at the turning point */
+#define QB_GROUPGAIN 3  /* energy brought to the ballistic groups by the electrons they receive from outside them */
 
 #define SPECIES_ELECTRON 0
 #define SPECIES_NEUTRAL  1
@@ -101,12 +105,17 @@ const static char * const speciesname_chem[ns] = {
 };
 
 typedef struct {
-  double phigauge,phicathode,epsemit,Tborn,zeta,EcritfactReaction7,chi0,kturnmax,Qbeamext;
+  double phigauge,phicathode,epsemit,Tborn,kturnmax,Qbeamext;
+  double a,q;              /* constants of the runaway fraction, Eq. (13) of parent2026 */
+  double epsOPB;           /* eV, shape parameter of the energy distribution of the secondaries, Eq. (28) */
+  double epspair,epssub;   /* eV, of the ionization after de-beaming, Eq. (41) and Reaction 8 */
+  double kfactReaction7;   /* factor multiplying the rate coefficient of Reaction 7 */
   bool UNIFORMLEVELS;
   bool BALLISTIC;          /* FALSE: no ballistic electrons, the model collapses to the fluid LEA model */
   double epslevel[nb+1];   /* levels in eV, epslevel[1..nb] (Eq. 2 of parent2026) */
   EXM_vec3D_t beamdir;     /* unit vector along which the ballistic groups travel */
   /* the following are computed from the above once the control file is read */
   double philo[nb+1],phihi[nb+1],phimid[nb+1],Deltaphi[nb+1],r[nb+1];
-  double phiemit,epsborn,lossmax;
+  double phiemit,epsborn;
+  long coul_dest[nb+1];    /* destination b' of the Coulomb drag of group b (Reaction 9), 0 for the bulk */
 } gl_model_chem_t;

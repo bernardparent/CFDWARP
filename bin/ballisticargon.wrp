@@ -6,7 +6,7 @@
                       Computational Fluid Dynamics, Waves, Reactions, Plasmas
   _______________________________________________________________________________________________
 
-  Version                          26dec23b
+  Version                          26dec24a
   Compiler                         gcc 12.2.0 with OPENMP threads with assertions
   Compiled on                      Oct 14 2026 at 10:31:57
   Cycle Strategy                   Standard
@@ -297,11 +297,14 @@ Model(
     phicathode=0.0;     {V, potential of the cathode}
     epsemit=1.0;        {eV, energy of the electrons emitted from the cathode}
     Tborn=1600.0;       {K, temperature at which electrons are created in the volume}
-    zeta=0.8;           {straggling parameter of the runaway partition (Eq. 12)}
-    EcritfactReaction7=5.0; {ratio of the critical field of Reaction 7, Ecrit7, to Ecrit (Eq. 10); 1e99 turns Reaction 7 off}
-    chi0=0.5;           {share of the bulk electrons that can be re-collimated (Eq. 34)}
+    a=1.09;             {constant a of the runaway fraction (Eq. 13)}
+    q=2.12;             {constant q of the runaway fraction (Eq. 13)}
+    epsOPB=10.0;        {eV, shape parameter of the energy distribution of the secondaries (Eq. 28)}
+    epspair=25.35;      {eV, energy spent per ionization after de-beaming (Eq. 41)}
+    epssub=4.455;       {eV, energy of the electrons created by the ionization after de-beaming (Reaction 8)}
+    kfactReaction7=0.0; {factor multiplying the rate coefficient of Reaction 7 (Eq. 59); 0 turns it off}
     kturnmax=1e12;      {1/s, cap on the turning point rate coefficient (Eq. 32)}
-    Qbeamext=15000;       {W/m3, power deposited by an external electron beam (Reaction 8)}
+    Qbeamext=15000;       {W/m3, power deposited by an external electron beam (Reaction 10)}
     beamdir_x=1.0;      {direction along which the ballistic groups travel}
     beamdir_y=0.0;
     beamdir_z=0.0;

@@ -331,7 +331,7 @@ static void find_beamdir(gl_t *gl, EXM_vec3D_t beamdir){
 }
 
 
-/* dimensionless offset xi_j of the mean group potential, Eqs. (A.4) and (A.5) */
+/* dimensionless offset xi_j of the mean group potential, Eqs. (98) and (99) */
 static double _xi(gl_t *gl, long j, double phi){
   double y,z,r,xi;
   y=(phi-gl->model.chem.phimid[j])/gl->model.chem.Deltaphi[j];
@@ -354,7 +354,7 @@ static double _xi(gl_t *gl, long j, double phi){
 }
 
 
-/* mean group potential in V, Eq. (18), and phi_nb=phi_emit for the emission group */
+/* mean group potential in V, Eq. (22), and phi_nb=phi_emit for the emission group */
 double _phibar(gl_t *gl, long j, double phi){
   double phibar;
   if (j==nb) phibar=gl->model.chem.phiemit;
@@ -1737,36 +1737,34 @@ static inline void add_to_dS_term(double *dS, double term){
 
 
 /* energy source terms of the reactions of the ballistic electron model (parent2026), added to the source terms S of find_Schem(): the bulk
-   electrons receive Qborn and Qbeam and lose Qrun (Eqs. (41)-(43)); the kinetic energy of the ballistic groups is not
-   part of the total energy, which hence receives what the groups lose in collisions (Qbeam and the thresholds of the
-   excitations and ionizations) and loses what the bulk gives to the groups through runaway (Qrun) */
+   electrons receive QB_BULKGAIN and lose QB_BULKLOSS (Eq. (64)); the kinetic energy of the ballistic groups is not part of
+   the total energy, which hence receives what the groups lose in collisions and at the turning point (QB_GROUPLOSS) and
+   loses what the electrons they receive from outside them bring (QB_GROUPGAIN) */
 void add_Schem_ballistic(np_t *np, gl_t *gl, long l, spec_t rhok, double T, double Te, flux_t S){
   double Q[numQballistic],dQdT[numQballistic],dQdTe[numQballistic];
   spec_t dQdrhok[numQballistic];
   find_Q_ballistic(np[l], gl, rhok, T, Te, FALSE, Q, dQdrhok, dQdT, dQdTe);
   if (is_TEMODEL_transport(gl)) {
-    S[fluxee]+=Q[QB_BORN]+Q[QB_BEAM]-Q[QB_RUN];
+    S[fluxee]+=Q[QB_BULKGAIN]-Q[QB_BULKLOSS];
   }
-  S[fluxet]+=Q[QB_BEAM]+Q[QB_THRESHOLD]-Q[QB_RUN];
+  S[fluxet]+=Q[QB_GROUPLOSS]-Q[QB_GROUPGAIN];
 }
 
 
-/* Jacobian of the energy source terms of add_Schem_ballistic(), added to dS_dU of find_dSchem_dU(); Qborn, Qbeam
-   and the thresholds are gains and Qrun is a loss: each contribution goes through add_to_dS_term() */
+/* Jacobian of the energy source terms of add_Schem_ballistic(), added to dS_dU of find_dSchem_dU(); QB_BULKGAIN and
+   QB_GROUPLOSS are gains and QB_BULKLOSS and QB_GROUPGAIN are losses: each contribution goes through add_to_dS_term() */
 void add_dSchem_dU_ballistic(np_t *np, gl_t *gl, long l, spec_t rhok, double T, double Te, flux_t dTdU, flux_t dTedU, sqmat_t dS_dU){
   long s,cnt,row,n;
   double sgn;
   double Q[numQballistic],dQdT[numQballistic],dQdTe[numQballistic];
   spec_t dQdrhok[numQballistic];
   find_Q_ballistic(np[l], gl, rhok, T, Te, TRUE, Q, dQdrhok, dQdT, dQdTe);
-  for (cnt=0; cnt<6; cnt++){
+  for (cnt=0; cnt<4; cnt++){
     switch (cnt){
-      case 0: row=fluxee; n=QB_BORN;      sgn=+1.0; break;
-      case 1: row=fluxee; n=QB_BEAM;      sgn=+1.0; break;
-      case 2: row=fluxee; n=QB_RUN;       sgn=-1.0; break;
-      case 3: row=fluxet; n=QB_BEAM;      sgn=+1.0; break;
-      case 4: row=fluxet; n=QB_THRESHOLD; sgn=+1.0; break;
-      default: row=fluxet; n=QB_RUN;      sgn=-1.0; break;
+      case 0: row=fluxee; n=QB_BULKGAIN;  sgn=+1.0; break;
+      case 1: row=fluxee; n=QB_BULKLOSS;  sgn=-1.0; break;
+      case 2: row=fluxet; n=QB_GROUPLOSS; sgn=+1.0; break;
+      default: row=fluxet; n=QB_GROUPGAIN; sgn=-1.0; break;
     }
     if (row==fluxee && !is_TEMODEL_transport(gl)) continue;
     for (s=0; s<ns; s++) add_to_dS_term(&(dS_dU[row][s]),sgn*dQdrhok[n][s]);
@@ -1778,8 +1776,8 @@ void add_dSchem_dU_ballistic(np_t *np, gl_t *gl, long l, spec_t rhok, double T, 
 
 /* electron densities Nk at the cathode wall node lA, once those of the ions are set: with ballistic electrons, the
    secondary electrons of an electrode that the beam direction enters all go to the emission group nb, whose flux normal
-   to the wall is gamma times the ion flux to the wall (Eq. (50) of parent2026); the bulk and the volumetric groups receive
-   nothing from the cathode (Eq. (51)); those of a dielectric wall or of a wall that the beam direction does not enter go
+   to the wall is gamma times the ion flux to the wall (Eq. (70) of parent2026); the bulk and the volumetric groups receive
+   nothing from the cathode (Eq. (71)); those of a dielectric wall or of a wall that the beam direction does not enter go
    to the bulk, as without ballistic electrons; gamma is the secondary emission coefficient of the wall */
 void update_Nk_electrons_at_cathode_ballistic(np_t *np, gl_t *gl, long lA, long lB, long lC, long theta, long thetasgn, double gamma, spec_t Nk){
   double Gammai,Vemitn,beamdirn,Newall,relaxNe_bdry;
@@ -1829,10 +1827,60 @@ void update_Nk_electrons_at_cathode_ballistic(np_t *np, gl_t *gl, long lA, long 
 
 
 /* bulk electron density Nk[speceminus] at the anode wall node lA of a wall that does not absorb the electrons: zero
-   gradient (Eq. (52) of parent2026); the ballistic groups flow out, with Nk set to the near-wall value by the fluid
-   module */
+   gradient (Eq. (72) of parent2026); with BALLISTIC=TRUE, the ballistic groups are then set by
+   update_Nk_ballistic_groups_at_wall() */
 void update_Nk_electrons_at_anode_ballistic(np_t *np, gl_t *gl, long lA, long lB, spec_t Nk){
   Nk[speceminus]=_Nk(np[lA],gl,speceminus)+gl->cycle.fluid.relaxNe_bdry*(_Nk(np[lB],gl,speceminus)-_Nk(np[lA],gl,speceminus));
+}
+
+
+/* densities Nk of the ballistic groups at the wall node lA of any wall, electrode or dielectric, once those of the ions
+   are set; with BALLISTIC=TRUE, they follow the beam direction and not the cathode/anode test that sets the bulk
+   electrons and the ions: where the beam goes toward the wall or along it (beamdir.n<=0, with n the unit vector normal
+   to the wall pointing toward the fluid), the groups are upwinded and have a zero gradient; where the beam leaves the
+   wall (beamdir.n>0), the groups flow in: at an electrode, the flux of the emission group normal to the wall is gamma
+   times the ion flux to the wall (Eq. (70) of parent2026) and the other groups are relaxed to 0; at a dielectric wall,
+   all groups are relaxed to 0; gamma is the secondary emission coefficient of the wall */
+void update_Nk_ballistic_groups_at_wall(np_t *np, gl_t *gl, long lA, long lB, long lC, long theta, long thetasgn, double gamma, spec_t Nk){
+  double Gammai,Vemitn,beamdirn,Newall,relaxNe_bdry;
+  long dim,spec;
+  bool DIELECTRIC;
+  dim_t n;
+  EXM_vec3D_t beamdir;
+
+  if (!gl->model.chem.BALLISTIC) return;
+  if (!find_unit_vector_normal_to_boundary_plane(np, gl, lA, lB, lC, TYPELEVEL_FLUID_WORK, n))
+    fatal_error("Problem finding the unit vector normal to the wall in update_Nk_ballistic_groups_at_wall().");
+  find_beamdir(gl, beamdir);
+  beamdirn=0.0;
+  for (dim=0; dim<nd; dim++) beamdirn+=beamdir[dim]*n[dim];
+
+  if (beamdirn<=0.0){
+    /* the beam goes toward the wall or along it: upwinded, zero gradient */
+    for (spec=0; spec<ns; spec++){
+      if (_is_ballistic_group(spec)) Nk[spec]=_Nk(np[lB],gl,spec);
+    }
+  } else {
+    /* the beam leaves the wall: the groups flow in */
+    relaxNe_bdry=gl->cycle.fluid.relaxNe_bdry;
+    DIELECTRIC=is_node_bdry_dielectric(np[lA]);
+    Gammai=0.0;
+    Vemitn=0.0;
+    if (!DIELECTRIC){
+      for (spec=0; spec<ncs; spec++){
+        if (speciestype[spec]==SPECIES_IONPLUS)
+          Gammai+=Nk[spec]*max(0.0,_Vk_drift_perp_to_bdry(np, gl, lA, lB, lC, theta, thetasgn, spec));
+      }
+      Vemitn=_Ve_group(gl,specegroup(nb),_phi(np[lA],gl))*beamdirn;
+      if (Vemitn<=0.0) fatal_error("The emission group has no speed at the cathode: the potential there must be above phicathode-epsemit.");
+    }
+    for (spec=0; spec<ns; spec++){
+      if (_is_ballistic_group(spec)){
+        if (!DIELECTRIC && spec==specegroup(nb)) Newall=gamma*Gammai/Vemitn; else Newall=0.0;
+        Nk[spec]=_Nk(np[lA],gl,spec)+relaxNe_bdry*(Newall-_Nk(np[lA],gl,spec));
+      }
+    }
+  }
 }
 
 
