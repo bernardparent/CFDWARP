@@ -7,6 +7,14 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 28a
+  * in /model/metrics/_generic/metrics.c
+    - in find_unit_vector_normal_to_boundary_plane(), fixed a bug by no longer looking for the
+      other nodes of the wall along the dimension going from lA to lB: the normal was along the
+      edge at a convex edge in 3D, and was not found at a convex corner in 2D nor on a face 3 nodes
+      wide between two of them; at a convex corner or edge, the normal is now the one of the face
+      on the side of lB; where the normal was already correct, it is unchanged
+
 2026 DEC 27a
   * the test case bin/ballisticargon.wrp is now time accurate and must be run with CFDWARP compiled
     with the BDF temporal discretization: from a uniform plasma of 1e17 1/m3 without any applied

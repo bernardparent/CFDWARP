@@ -615,21 +615,29 @@ void find_metrics_at_node(np_t *np, gl_t *gl, long l,
 
 // finds the unit normal vector perpendicular to the boundary surface and pointing towards the fluid
 bool find_unit_vector_normal_to_boundary_plane(np_t *np, gl_t *gl, long lA, long lB, long lC, int TYPELEVEL, dim_t n){
-  long cnt,nodefound,lA2,lA3,dim,iA,jA,kA,iB,jB,kB;
+  long cnt,nodefound,l,lA2,lA3,dim,theta,iA,jA,kA,iB,jB,kB;
   EXM_vec3D_t vecA2,vecA3,vecB,vecnormal;
   double vecmag;
   nodefound=1;
   assert(is_node_bdry(np[lA], TYPELEVEL));
   
-  // first check if lB is perpendicular to the surface along the generalized coordinates (can't deal with a corner node here)
+  // first check if lB is along one of the generalized coordinates from lA and find this dimension theta; at a convex
+  // corner or edge, the normal is the one of the face that is on the side of lB (can't deal with a concave corner here)
   find_ijk_from_l(gl, lA, &iA, &jA, &kA);
   find_ijk_from_l(gl, lB, &iB, &jB, &kB);
   
   cnt=0;
+  theta=0;
   if (iA!=iB) cnt++;
-  if (jA!=jB) cnt++;
+  if (jA!=jB) {
+    cnt++;
+    theta=1;
+  }
 #ifdef _3D
-  if (kA!=kB) cnt++;
+  if (kA!=kB) {
+    cnt++;
+    theta=2;
+  }
 #endif  
   if (cnt!=1){
     //fatal_error("Inner node B is misaligned with boundary node A in find_unit_vector_normal_to_boundary_plane(): iA=%ld jA=%ld kA=%ld iB=%ld jB=%ld kB=%ld \n",iA,jA,kA,iB,jB,kB); 
@@ -638,32 +646,16 @@ bool find_unit_vector_normal_to_boundary_plane(np_t *np, gl_t *gl, long lA, long
 
   lA2=0; // to prevent compiler warning
   lA3=0; // to prevent compiler warning
+  // find the nodes lA2 and lA3 next to lA on the surface, hence along the dimensions other than theta;
+  // a node located on a convex corner or edge is used only if there is no other
   for (dim=0; dim<nd; dim++){
-    if (is_node_bdry_with_single_direc(np,gl,_al(gl,lA,dim,+1), TYPELEVEL)){
-      switch (nodefound){
-        case 1: 
-          lA2=_al(gl,lA,dim,+1); 
-          nodefound++; 
-        break;
-        case 2: 
-          lA3=_al(gl,lA,dim,+1); 
-          nodefound++; 
-        break;
-      }
-      
-    } else {
-      if (is_node_bdry_with_single_direc(np,gl,_al(gl,lA,dim,-1), TYPELEVEL)){
-        switch (nodefound){
-          case 1: 
-            lA2=_al(gl,lA,dim,-1); 
-            nodefound++; 
-          break;
-          case 2: 
-            lA3=_al(gl,lA,dim,-1); 
-            nodefound++; 
-          break;
-        }
-        
+    if (dim!=theta){
+      l=_al(gl,lA,dim,+1);
+      if (!is_node_bdry_with_single_direc(np,gl,l,TYPELEVEL)) l=_al(gl,lA,dim,-1);
+      if (!is_node_bdry_with_single_direc(np,gl,l,TYPELEVEL) && is_node_bdry(np[_al(gl,lA,dim,+1)],TYPELEVEL)) l=_al(gl,lA,dim,+1);
+      if (is_node_bdry(np[l],TYPELEVEL)){
+        if (nodefound==1) lA2=l; else lA3=l;
+        nodefound++;
       }
     }
   }
