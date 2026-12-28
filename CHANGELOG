@@ -7,6 +7,21 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 27a
+  * the test case bin/ballisticargon.wrp is now time accurate and must be run with CFDWARP compiled
+    with the BDF temporal discretization: from a uniform plasma of 1e17 1/m3 without any applied
+    voltage, the potential of the cathode is lowered linearly to -1000 V in 0.01 ms, with the anode
+    at 0 V, in 30 time levels of 300 iterations; it is run from the Init, without a restart file,
+    and it writes a data file at the end of each time level
+  * in /bin/ballisticargon.wrp
+    - SteadyState() is replaced by DualTimeStepping() with STENCIL_BDF1; the steady state at 400 V
+      and the startup without ballistic electrons (STARTUP) are removed
+    - added phianode, phicathodemin, tramp, numtimelevels, Nplasma and kfactR7
+    - the potential of the cathode is given to Epotential() and to ArPlasmaBallistic20s() at the
+      start of each time level
+    - relaxTe is set to 1.0 and chiemin to 1e-11
+    - Lc is set to 1.0, with 3000 SOR and 4 IMAF sweeps per iteration for the potential
+
 2026 DEC 24a
   * the _Ar_Plasma_Ballistic_20s chemical solver follows the revised Birth-Potential paper (Parent
     and Perry, revised version v48a): the runaway fraction f_run(E,eps) has the direction factor

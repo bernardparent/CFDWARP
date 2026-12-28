@@ -6,9 +6,9 @@
                       Computational Fluid Dynamics, Waves, Reactions, Plasmas
   _______________________________________________________________________________________________
 
-  Version                          26dec24a
+  Version                          26dec27a
   Compiler                         gcc 12.2.0 with OPENMP threads with assertions
-  Compiled on                      Oct 14 2026 at 10:31:57
+  Compiled on                      Dec 25 2026 at 15:43:03
   Cycle Strategy                   Standard
   Fluid Relaxation                 Block DDADI [2,1]
   EM Field Relaxation              Implicit schemes based on approximate factorization including
@@ -18,7 +18,7 @@
                                    AOWENO [10], and eigenvalue conditioning HARTEN, GNOFFO
                                    [12], PECLET [13], PASCAL [8], and PARENT positivity-
                                    preserving filter [14]
-  Temporal Discretization          Steady-State
+  Temporal Discretization          BDF
   Fluid Model                      Navier-Stokes with drift-diffusion plasma model [15]
   Thermodynamic Model              NASA Glenn Polynomials [16].
   Transport Model                  Dixon-Lewis [17]
@@ -76,12 +76,16 @@
 
 }
 
-{This case must be started in two steps. First set STARTUP=TRUE below and run it from the Init:
- this gives 500 iterations without the ballistic electrons (BALLISTIC=FALSE). Then set STARTUP=FALSE
- and restart from the data file obtained (flag -i) for the iterations with the ballistic electrons.
- Started from the Init with the ballistic electrons, the solution diverges within 20 iterations,
- near the edges of the cathode.}
-STARTUP=FALSE;
+{Time-accurate case, to be run with CFDWARP compiled with the BDF temporal discretization. Run it from
+ the Init: no restart file is needed. It starts from a uniform plasma with no applied voltage. The anode
+ stays at phianode while the potential of the cathode goes linearly from phianode at t=0 to phicathodemin
+ at t=tramp, in numtimelevels time levels. A data file is written at the end of each time level.}
+phianode=0.0;         {V, potential of the anode}
+phicathodemin=-1000.0; {V, lowest potential of the cathode, reached at t=tramp}
+tramp=1.0e-5;         {s, duration of the linear ramp of the cathode potential}
+numtimelevels=30;     {number of time levels within tramp}
+Nplasma=1.0e17;       {1/m3, initial density of the bulk electrons and of Ar+, uniform}
+kfactR7=0.0;          {factor multiplying the rate coefficient of Reaction 7 (Eq. 59); 0 turns it off}
 
 is=1;
 ie=101;
@@ -242,7 +246,7 @@ Model(
     wminN2=0.01;                  {min mass fraction allowed for N2}
     wmin=1.0e-50;                  {min mass fraction allowed in the domain for neutrals}
     chiimin=1e-30;  chiimax=1.0;    {min and max ion molar fraction}
-    chiemin=1e-12;  chiemax=1.0;    {min and max electron molar fraction}
+    chiemin=1e-11;  chiemax=1.0;    {min and max electron molar fraction}
     chibmin=1e-25;  {min molar fraction of each ballistic group}
     Nminbdry=1e8;   {the minimum number density in 1/m3 for the charged species at the bdry nodes}
     SetBodyForce(is,js, ie,je, 0.0{N/m3},0.0{N/m3});
@@ -284,7 +288,7 @@ Model(
     wminN2=0.01; 
     wmin=1.0e-50;                  {min mass fraction allowed in the domain for neutrals}
     chiimin=1e-30;  chiimax=1.0;    {min and max ion molar fraction}
-    chiemin=1e-12;  chiemax=1.0;    {min and max electron molar fraction}
+    chiemin=1e-11;  chiemax=1.0;    {min and max electron molar fraction}
     chibmin=1e-25;  {min molar fraction of each ballistic group}
     Nminbdry=1e8;   {the minimum number density in 1/m3 for the charged species at the bdry nodes}
     gamma=0.1e0;    {secondary emission coefficient of all the walls; only the cathode and the dielectric walls emit}
@@ -292,9 +296,11 @@ Model(
     SetHeatDeposited(is,js, ie,je, 0.0 {W/m3});
   );
   ArPlasmaBallistic20s(
-    BALLISTIC=!STARTUP;
-    phigauge=400;    {V, potential mapped to the zero of the energy axis (Eq. 3)}
-    phicathode=0.0;     {V, potential of the cathode}
+    BALLISTIC=TRUE;
+    phigauge=phianode;  {V, potential mapped to the zero of the energy axis (Eq. 3)}
+    phicathode=phicathodemin; {V, potential of the cathode; reset at each time level in Cycle(); to restart from the
+                               data file of time level N, or to post-process it, set it here to the potential of
+                               that level, phianode+(phicathodemin-phianode)*N/numtimelevels}
     epsemit=1.0;        {eV, energy of the electrons emitted from the cathode}
     Tborn=1600.0;       {K, temperature at which electrons are created in the volume}
     a=1.09;             {constant a of the runaway fraction (Eq. 13)}
@@ -302,7 +308,7 @@ Model(
     epsOPB=10.0;        {eV, shape parameter of the energy distribution of the secondaries (Eq. 28)}
     epspair=25.35;      {eV, energy spent per ionization after de-beaming (Eq. 41)}
     epssub=4.455;       {eV, energy of the electrons created by the ionization after de-beaming (Reaction 8)}
-    kfactReaction7=0.0; {factor multiplying the rate coefficient of Reaction 7 (Eq. 59); 0 turns it off}
+    kfactReaction7=kfactR7; {factor multiplying the rate coefficient of Reaction 7 (Eq. 59); 0 turns it off}
     kturnmax=1e12;      {1/s, cap on the turning point rate coefficient (Eq. 32)}
     Qbeamext=15000;       {W/m3, power deposited by an external electron beam (Reaction 10)}
     beamdir_x=1.0;      {direction along which the ballistic groups travel}
@@ -349,15 +355,10 @@ Init(
     Tv=T; {K}
     Te=3000; {K}
     Species("e-","e1-","e2-","e3-","e4-","e5-","e6-","e7-","e8-","e9-","e10-","e11-","e12-","e13-","e14-","e15-","e16-","e17-","Ar+","Ar");
-    All(INIT_TYPE6, 0.0,0.0, 1.3337069340e+02, 3.000000e+02, 3.1055900621e-08,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,1.0000000000e-30,3.1055900621e-08,9.9999993789e-01, 3.000000e+02, 3.000000e+02);
-    dsh=1.6e-3; {m, thickness of the cathode sheath in the initial condition}
-    for (i,is,ie,
-      xs=min(1.0,_x(i,js)/dsh);
-      xs2=xs*xs; xs4=xs2*xs2; xs8=xs4*xs4;
-      chii=4.0e-7+4.2e-6*xs4*sin(3.14159265*_x(i,js)/L);
-      chie=max(1.0e-12,chii*xs8);
-      Region(i,js, i,je, INIT_TYPE6, 0.0,0.0, 1.3337069340e+02, 300.0, chie,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,chii,1.0-chie-chii, 300.0, 40000.0);
-    );
+    Pinit=1.3337069340e+02; {Pa}
+    Tinit=300.0; {K, temperature of the gas and of the electrons}
+    chip=Nplasma*1.380649e-23*Tinit/Pinit; {molar fraction of the bulk electrons and of Ar+}
+    All(INIT_TYPE6, 0.0,0.0, Pinit, Tinit, chip,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,chip,1.0-2.0*chip, Tinit, Tinit);
     {
     Bdry(BDRY_WALLTFIXED1, INIT_TYPE6,Vx,Vy,P,T,chi_Ar,chi_eminus,chi_default,Tv,Te);
     Region(is,js,  ie,je, INIT_TYPE6,Vx,Vy,P,T,chi_Ar,chi_eminus,chi_default,Tv,Te);
@@ -382,14 +383,10 @@ Init(
     {same as for NavierStokesPlasma, with a negligible turbulence: k at kmin and a large psi}
     k=1e-10;  {J/kg}
     psi=1e6;  {1/s}
-    dsh=1.6e-3; {m, thickness of the cathode sheath in the initial condition}
-    for (i,is,ie,
-      xs=min(1.0,_x(i,js)/dsh);
-      xs2=xs*xs; xs4=xs2*xs2; xs8=xs4*xs4;
-      chii=4.0e-7+4.2e-6*xs4*sin(3.14159265*_x(i,js)/L);
-      chie=max(1.0e-12,chii*xs8);
-      Region(i,js, i,je, INIT_TYPE6, 0.0,0.0, 1.3337069340e+02, 300.0, chie,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,chii,1.0-chie-chii, k,psi, 300.0, 40000.0);
-    );
+    Pinit=1.3337069340e+02; {Pa}
+    Tinit=300.0; {K, temperature of the gas and of the electrons}
+    chip=Nplasma*1.380649e-23*Tinit/Pinit; {molar fraction of the bulk electrons and of Ar+}
+    All(INIT_TYPE6, 0.0,0.0, Pinit, Tinit, chip,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,1.0e-30,chip,1.0-2.0*chip, k,psi, Tinit, Tinit);
   );
   Epotential(
     {
@@ -402,10 +399,7 @@ Init(
     _______________________________________________________________________________________
 
     }
-    phi=0.0; {V}
-    All(INITEMF_TYPE1, phi);
-    dsh=1.6e-3; {m}
-    for (i,is,ie, xs=min(1.0,_x(i,js)/dsh); Region(i,js, i,je, INITEMF_TYPE1, 400.0*(1.0-(1.0-xs)*(1.0-xs))););
+    All(INITEMF_TYPE1, phianode);
     {
     Bdry(BDRYEMF_ELECTRODE, INITEMF_TYPE1,phi);
     Region(is,js,  ie,je,INITEMF_TYPE1,phi);
@@ -471,6 +465,9 @@ Disc(
     POSFILTER=POSFILTER_NONE;
     POSFILTER_numiter=4;
   );
+  BDF(
+    STENCIL=STENCIL_BDF1;
+  );
 );
 
 
@@ -482,7 +479,7 @@ Cycle(
                            near cathode}
     relaxNi_bdry=1.0;     {the ion density relaxation factor at the boundary }
     relaxNe_bdry=0.2;     {the electron density relaxation factor at the boundary }
-    relaxTe=0.3;          {the electron temperature relaxation factor }
+    relaxTe=1.0;          {the electron temperature relaxation factor }
     rhoref=0.1;           {reference density in kg/m3}
     Tref=300.0;           {reference temperature in K}
     Teref=20000.0;        {reference electron temperature in K}
@@ -514,7 +511,7 @@ Cycle(
                            near cathode}
     relaxNi_bdry=1.0;     {the ion density relaxation factor at the boundary }
     relaxNe_bdry=0.2;     {the electron density relaxation factor at the boundary }
-    relaxTe=0.3;          {the electron temperature relaxation factor }
+    relaxTe=1.0;          {the electron temperature relaxation factor }
     rhoref=0.1;           {reference density in kg/m3}
     Tref=300.0;           {reference temperature in K}
     Teref=20000.0;        {reference electron temperature in K}
@@ -548,21 +545,44 @@ Cycle(
     sigmaref=3e-6; {reference value for the conductivity in S/m -> used to determine the local time step of the potential equation}
     Uref_emfield[1]=100.0e0; {reference value for the electric field potential in Volts -> used to determine xi}
   );
-  SteadyState(
+  DualTimeStepping(
+    tmax=tramp;   {simulation time span in seconds}
+    dt=tramp/numtimelevels; {physical time step in seconds}
+    itermax=300;  {maximum number of iterations within one time level}
     sigma1=0.3;   {exponent of maximum pseudotime step in all dimensions}
     sigma2=0.0;   {exponent of maximum pseudotime step in all fluxes}
-    if (iter==1, CFL=0.01;);
+    {potential of the cathode at the end of the time step}
+    phic=phianode+(phicathodemin-phianode)*min(1.0,(time+dt)/tramp);
+    if (iter==1,
+      Init(Epotential(Region(is,jm1, is,jm2, INITEMF_TYPE1, phic);););
+      {the chemical solver follows the cathode: the emission group leaves the cathode with epsemit,
+       and the levels are uniform between 0 and phianode-phic; the other parameters are those of Model()}
+      Model(ArPlasmaBallistic20s(
+        BALLISTIC=TRUE; phigauge=phianode; phicathode=phic; epsemit=1.0; Tborn=1600.0;
+        a=1.09; q=2.12; epsOPB=10.0; epspair=25.35; epssub=4.455; kfactReaction7=kfactR7;
+        kturnmax=1e12; Qbeamext=15000; beamdir_x=1.0; beamdir_y=0.0; beamdir_z=0.0;
+        UNIFORMLEVELS=TRUE;
+      ););
+    );
+    if (time==0 && iter==1, CFL=0.01;);
+    if (time>0 && iter==1, CFL=0.1;); {pseudo-time CFL reset at the start of each time level}
     CFL=min(CFL*1.05,10);
-    UpdateFluid(CFL,PRECON_LOCALTIMESTEP,sigma1,sigma2);
-    Lc=1e-2;      {characteristic length scale in meters used to solve the emfield equation}
+    UpdateFluid(CFL,PRECON_LOCALTIMESTEP,sigma1,sigma2,dt);
+    Lc=1e0;      {characteristic length scale in meters used to solve the emfield equation}
     relaxEMF=0.8; {relaxation factor forced on the update of the emfield variables}
-    UpdateEMField(Lc,relaxEMF,TSEMF_SOR,500);
-    UpdateEMField(Lc,relaxEMF,TSEMF_IMAF,7);
+    UpdateEMField(Lc,relaxEMF,dt,TSEMF_SOR,3000);
+    UpdateEMField(Lc,relaxEMF,dt,TSEMF_IMAF,4);
     printf("%6.2f %6ld %9.3f   %E (%2ld %4ld,%4ld)  %E (%4ld,%4ld)  %s\n",
            CFL,iter,effiter_U,ximax,flux_ximax,i_ximax,
            j_ximax,ximax_emfield,i_ximax_emfield,j_ximax_emfield,clipinfo);
-    if (STARTUP && iter>=500, WriteDataFile(outputfilename); exit(EXIT_SUCCESS););
-    if (iter>=6500, WriteDataFile(outputfilename); exit(EXIT_SUCCESS););
+    if ((ximax<xiverge && ximax_emfield<xiverge_emfield) || iter>=itermax,
+      IncreaseTimeLevel();
+      WriteDataFile(outputfilename"."round(time/dt));
+      printf("dt=%E time=%Es phicathode=%E V\n",dt,time,phic);
+      if (time>tmax-0.1*dt,
+        exit(EXIT_SUCCESS);
+      );
+    );
   );
 );
 
