@@ -473,6 +473,9 @@ typedef struct {
    EXM_vec3D_t Ve_from_J_mem;
    EXM_vec3D_t Vk_from_Vk_interfaces_mem[ncs];
 #endif
+#ifdef _CHEM_BALLISTIC
+   dim_t ballisticline;   /* unit vector along the line followed by the ballistic electrons */
+#endif
 } npbs_t;
 
 

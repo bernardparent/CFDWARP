@@ -85,7 +85,11 @@ phicathodemin=-1000.0; {V, lowest potential of the cathode, reached at t=tramp}
 tramp=1.0e-5;         {s, duration of the linear ramp of the cathode potential}
 numtimelevels=30;     {number of time levels within tramp}
 Nplasma=1.0e17;       {1/m3, initial density of the bulk electrons and of Ar+, uniform}
+dsheath=1.1e-3;       {m, thickness of the cathode sheath, which sets the lines followed by the ballistic electrons}
 kfactR7=0.0;          {factor multiplying the rate coefficient of Reaction 7 (Eq. 59); 0 turns it off}
+LEVELSFOLLOWCATHODE=FALSE; {FALSE: the levels stay uniform between 0 and phianode-phicathodemin; TRUE: they are
+                      uniform between 0 and phianode-phicathode at each time level (valid if dt is much longer than
+                      the time the ballistic electrons take to cross the gap)}
 
 is=1;
 ie=101;
@@ -311,12 +315,13 @@ Model(
     kfactReaction7=kfactR7; {factor multiplying the rate coefficient of Reaction 7 (Eq. 59); 0 turns it off}
     kturnmax=1e12;      {1/s, cap on the turning point rate coefficient (Eq. 32)}
     Qbeamext=15000;       {W/m3, power deposited by an external electron beam (Reaction 10)}
-    beamdir_x=1.0;      {direction along which the ballistic groups travel}
-    beamdir_y=0.0;
-    beamdir_z=0.0;
-    UNIFORMLEVELS=TRUE; {levels uniform between 0 and phigauge-phicathode}
-    {if UNIFORMLEVELS=FALSE, give the 17 levels in eV in increasing order, 
-     epslevel1=0.0; epslevel2=...; up to epslevel17}
+    {lines followed by the ballistic electrons: they start from the cathode (second zone) and spread at its edges
+     over the sheath thickness; they are kept when the potential of the cathode changes in Cycle()}
+    FindBallisticElectronLinesFromCathode(is,js, ie,je, is,jm1, is,jm2, dsheath);
+    {levels in eV, uniform between 0 and phigauge-phicathodemin, or between 0 and phigauge-phicathode if
+     LEVELSFOLLOWCATHODE=TRUE; they are kept in Cycle() unless LEVELSFOLLOWCATHODE=TRUE}
+    if (LEVELSFOLLOWCATHODE, philowest=phicathode;, philowest=phicathodemin;);
+    for (cnt,1,17, epslevel[cnt]=(cnt-1)/16*(phigauge-philowest););
   );
   Epotential(
     Te_buffer=300.0;    {"buffer" electron temp. in K needed when determining mue: Te=max(Te,Te_buffer);  
@@ -555,13 +560,10 @@ Cycle(
     phic=phianode+(phicathodemin-phianode)*min(1.0,(time+dt)/tramp);
     if (iter==1,
       Init(Epotential(Region(is,jm1, is,jm2, INITEMF_TYPE1, phic);););
-      {the chemical solver follows the cathode: the emission group leaves the cathode with epsemit,
-       and the levels are uniform between 0 and phianode-phic; the other parameters are those of Model()}
+      {the emission group leaves the cathode with epsemit; the parameters not listed keep their values of Model()}
       Model(ArPlasmaBallistic20s(
-        BALLISTIC=TRUE; phigauge=phianode; phicathode=phic; epsemit=1.0; Tborn=1600.0;
-        a=1.09; q=2.12; epsOPB=10.0; epspair=25.35; epssub=4.455; kfactReaction7=kfactR7;
-        kturnmax=1e12; Qbeamext=15000; beamdir_x=1.0; beamdir_y=0.0; beamdir_z=0.0;
-        UNIFORMLEVELS=TRUE;
+        phicathode=phic;
+        if (LEVELSFOLLOWCATHODE, for (cnt,1,17, epslevel[cnt]=(cnt-1)/16*(phianode-phic);););
       ););
     );
     if (time==0 && iter==1, CFL=0.01;);

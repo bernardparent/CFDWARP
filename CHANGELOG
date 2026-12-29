@@ -7,6 +7,72 @@ ________________________________________________________________________________
 _____________________________________________________________________________________________________
 
 
+2026 DEC 28b
+  * the ballistic electrons of the _Ar_Plasma_Ballistic_20s chemical solver follow lines that depend
+    on the position: each fluid node has a unit vector along its line, set in the control file
+    within ArPlasmaBallistic20s() by FindBallisticElectronLinesFromCathode() or
+    SetBallisticElectronLines(), in 2D and 3D
+  * FindBallisticElectronLinesFromCathode(is,js, ie,je, cis,cjs, cie,cje, sheaththickness) (with the
+    k indices too in 3D) finds straight lines that start from the cathode of the second zone, for
+    the nodes of the first zone; the cathode can have several faces and be curved; the lines are
+    normal to the cathode except at less than one sheath thickness from its edges, where they are
+    tilted away from it; the cathode zone must hold only boundary nodes and unused nodes, and the
+    code stops if it holds an inner node
+  * SetBallisticElectronLines(is,js, ie,je, nx,ny) (with the k indices and nz too in 3D) sets the
+    lines to a constant direction
+  * where the lines converge or diverge, the flux of the ballistic electrons at an interface is the
+    sum of what each of the two nodes sends through it, also in the current of the potential
+    equation
+  * the levels of the _Ar_Plasma_Ballistic_20s chemical solver are always given in the control file
+    as epslevel[1] to epslevel[17], and UNIFORMLEVELS is removed; the default control file sets them
+    uniform between 0 and phigauge-phicathode with a for loop; when Model() is called again within
+    Cycle() with phicathode only, the levels are kept and phiemit follows the cathode
+  * the code stops if the cathode lies below the lowest level, phigauge-epslevel[17]
+  * in /model/share/fluid_plasma_share.c
+    - added find_ballisticlines_from_cathode(): sets the lines of the nodes of a zone, given the
+      cathode and the sheath thickness; stops if the cathode zone holds an inner node
+    - removed find_beamdir(): replaced by the vector of each node
+    - in _Vstar_ballistic_group(), the group follows the line of the node
+    - in _Jstar_ballistic_groups_interface(), the flux is the sum of what each of the two nodes
+      sends through the interface
+    - in add_Dstarmat_ballistic_groups(), the speed is along the line of the node
+    - in add_Dstar_interface_ballistic_groups(), the speeds of the two nodes are along their own
+      lines
+    - in add_Dstar_ballistic_groups(), the speed is along the line of the node
+    - in update_Nk_electrons_at_cathode_ballistic(), the emission follows the line of the wall node
+    - in update_Nk_ballistic_groups_at_wall(), the inflow and outflow follow the line of the wall
+      node
+    - in find_post_variable_name_ballistic(), the components of the line vector are added
+    - in find_post_variable_value_ballistic(), the components of the line vector are added, and the
+      current of the groups is along the line
+  * in /model/share/fluid_plasma_share.h, find_ballisticlines_from_cathode() is declared
+  * in /model/chem/_Ar_Plasma_Ballistic_20s/chem.c
+    - in write_model_chem_template(), beamdir_x, beamdir_y and beamdir_z are replaced by the two new
+      actions, and the levels are set with a for loop on epslevel[cnt]
+    - in read_model_chem_actions_2(), the two new actions are read
+    - in read_model_chem_actions(), beamdir_x, beamdir_y, beamdir_z and UNIFORMLEVELS are no longer
+      read, the levels are always read as epslevel[1] to epslevel[17], and the code stops if the
+      cathode lies below the lowest level or, with ballistic electrons, if the line of a fluid node
+      isn't set
+    - in find_group_geometry(), the Coulomb drag moves the electrons of the emission group to the
+      most energetic group whose mean potential far from its window is above phiemit
+    - in find_W_Q_parent2026(), the field that accelerates the groups is the component along the
+      line of the node
+  * in /model/chem/_Ar_Plasma_Ballistic_20s/chem.hh, beamdir and UNIFORMLEVELS are removed
+  * in /model/chem/_Ar_Plasma_Ballistic_20s/doc/report.tex, the lines of the ballistic electrons,
+    the two new actions, the levels given as epslevel[j], the levels that are fixed or follow the
+    cathode, and the drag of the emission group are described
+  * in /model/fluid/_Navier-Stokes_plasma/fluid.hh, the number of post variables includes the line
+    vector
+  * in /model/fluid/_Favre-Reynolds_plasma/fluid.hh, the number of post variables includes the line
+    vector
+  * in /src/common.h, ballisticline is added to npbs_t, only if the chemical solver has ballistic
+    electrons
+  * in /bin/ballisticargon.wrp, the lines come from FindBallisticElectronLinesFromCathode(), with a
+    sheath thickness dsheath of 1.1 mm; the levels are uniform between 0 and phianode-phicathodemin
+    and are kept in Cycle(), or follow the cathode at each time level with LEVELSFOLLOWCATHODE=TRUE;
+    the Model() of Cycle() gives phicathode only
+
 2026 DEC 28a
   * in /model/metrics/_generic/metrics.c
     - in find_unit_vector_normal_to_boundary_plane(), fixed a bug by no longer looking for the

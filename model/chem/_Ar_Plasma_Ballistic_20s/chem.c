@@ -91,14 +91,19 @@ void write_model_chem_template(FILE **controlfile){
     "    kfactReaction7=0.0; {factor multiplying the rate coefficient of Reaction 7 (Eq. 59); 0 turns it off}\n"
     "    kturnmax=1e12;      {1/s, cap on the turning point rate coefficient (Eq. 55)}\n"
     "    Qbeamext=0.0;       {W/m3, power deposited by an external electron beam (Reaction 10)}\n"
-    "    beamdir_x=1.0;      {direction along which the ballistic groups travel}\n"
-    "    beamdir_y=0.0;\n"
-    "    beamdir_z=0.0;\n"
-    "    UNIFORMLEVELS=TRUE; {levels uniform between 0 and phigauge-phicathode}\n"
-    "    {if UNIFORMLEVELS=FALSE, give the %d levels in eV in increasing order, \n"
-    "     epslevel1=0.0; epslevel2=...; up to epslevel%d}\n"
+    "    {lines followed by the ballistic electrons, needed at all the fluid nodes: either straight lines that start from the\n"
+    "     cathode and spread at its edges, or a constant direction; where the zones of several calls overlap, the last prevails}\n"
+    "    FindBallisticElectronLinesFromCathode(is,"if2DL("js,")if3DL("ks,")" ie,"if2DL("je,")if3DL("ke,")" {zone where the lines are set}\n"
+    "                                          is,"if2DL("js,")if3DL("ks,")" is,"if2DL("je,")if3DL("ke,")" {cathode}\n"
+    "                                          1e-3); {m, thickness of the cathode sheath}\n"
+    "    {\n"
+    "    SetBallisticElectronLines(is,"if2DL("js,")if3DL("ks,")" ie,"if2DL("je,")if3DL("ke,")" 1.0"if2DL(",0.0")if3DL(",0.0")");\n"
+    "    }\n"
+    "    {levels in eV in increasing order, here uniform between 0 and phigauge-phicathode; the lowest one must not\n"
+    "     lie below the cathode; they are kept when Model() is called again in Cycle() without them}\n"
+    "    for (cnt,1,%d, epslevel[cnt]=(cnt-1)/%d*(phigauge-phicathode););\n"
     "  );\n"
-  ,_CHEM_ACTIONNAME,nb,nb);
+  ,_CHEM_ACTIONNAME,nb,nb-1);
 }
 
 
@@ -222,11 +227,13 @@ static void find_group_geometry(gl_t *gl){
   chem->r[nb]=0.0;
   chem->epsborn=1.5*kB*chem->Tborn/echarge;
   /* destination b' of the Coulomb drag (Section 2.6): the most energetic volumetric group whose window lies
-     entirely above the one of group b, that is b-1 for a volumetric group; 0 (the bulk) if there is none */
+     entirely above the one of group b, that is b-1 for a volumetric group; for the emission group, whose
+     potential may lie inside a window when the levels don't follow the cathode, the most energetic group
+     whose mean potential far from its window (at phigauge) is above phiemit; 0 (the bulk) if there is none */
   for (j=1; j<=nb; j++){
     chem->coul_dest[j]=0;
     for (jj=j-1; jj>=1; jj--){
-      if (chem->philo[jj]>=chem->phihi[j]) {
+      if ((j<nb && chem->philo[jj]>=chem->phihi[j]) || (j==nb && _phibar(gl,jj,chem->phigauge)>chem->phiemit)) {
         chem->coul_dest[j]=jj;
         break;
       }
@@ -236,14 +243,51 @@ static void find_group_geometry(gl_t *gl){
 
 
 void read_model_chem_actions_2(char *actionname, char **argum, SOAP_codex_t *codex){
+  zone_t zone,cathode;
+  long i,j,k,dim;
+  double norm,d;
+  dim_t n;
+  np_t *np=*((readcontrolarg_t *)codex->action_args)->np;
+  gl_t *gl=((readcontrolarg_t *)codex->action_args)->gl;
+
+  if (strcmp(actionname,"SetBallisticElectronLines")==0) {
+    SOAP_substitute_all_argums(argum, codex);
+    if (SOAP_number_argums(*argum)!=nd*3)
+      SOAP_fatal_error(codex,"Number of arguments not equal to %d in SetBallisticElectronLines(); action.",nd*3);
+    find_zone_from_argum(*argum, 0, gl, codex, &zone);
+    norm=0.0;
+    for (dim=0; dim<nd; dim++){
+      n[dim]=SOAP_get_argum_double(codex,*argum,2*nd+dim);
+      norm+=sqr(n[dim]);
+    }
+    if (norm==0.0) SOAP_fatal_error(codex,"The components of the vector given to SetBallisticElectronLines() can not all be zero.");
+    find_zone_intersection(zone,gl->domain_lim,&zone);
+    for_ijk(zone,is,js,ks,ie,je,ke){
+      for (dim=0; dim<nd; dim++) np[_ai(gl,i,j,k)].bs->ballisticline[dim]=n[dim]/sqrt(norm);
+    }
+    codex->ACTIONPROCESSED=TRUE;
+  }
+
+  if (strcmp(actionname,"FindBallisticElectronLinesFromCathode")==0) {
+    SOAP_substitute_all_argums(argum, codex);
+    if (SOAP_number_argums(*argum)!=nd*4+1)
+      SOAP_fatal_error(codex,"Number of arguments not equal to %d in FindBallisticElectronLinesFromCathode(); action.",nd*4+1);
+    find_zone_from_argum(*argum, 0, gl, codex, &zone);
+    find_zone_from_argum(*argum, 2*nd, gl, codex, &cathode);
+    d=SOAP_get_argum_double(codex,*argum,4*nd);
+    if (d<=0.0) SOAP_fatal_error(codex,"The sheath thickness given to FindBallisticElectronLinesFromCathode() must be positive.");
+    find_ballisticlines_from_cathode(np, gl, zone, cathode, d);
+    codex->ACTIONPROCESSED=TRUE;
+  }
 }
 
 
 void read_model_chem_actions(char *actionname, char **argum, SOAP_codex_t *codex){
-  long numvarsinit,j,dim;
+  long numvarsinit,i,j,k,l,dim;
   double norm;
   char varname[100];
   void (*action_original) (char *, char **, struct SOAP_codex_t *);
+  np_t *np=*((readcontrolarg_t *)codex->action_args)->np;
   gl_t *gl=((readcontrolarg_t *)codex->action_args)->gl;
   gl_model_chem_t *chem;
 
@@ -283,29 +327,27 @@ void read_model_chem_actions(char *actionname, char **argum, SOAP_codex_t *codex
     if (chem->kturnmax<=0.0) SOAP_fatal_error(codex,"kturnmax must be positive.");
     find_double_var_from_codex(codex,"Qbeamext",&chem->Qbeamext);
     if (chem->Qbeamext<0.0) SOAP_fatal_error(codex,"Qbeamext must not be negative.");
-    find_double_var_from_codex(codex,"beamdir_x",&chem->beamdir[0]);
-    find_double_var_from_codex(codex,"beamdir_y",&chem->beamdir[1]);
-    find_double_var_from_codex(codex,"beamdir_z",&chem->beamdir[2]);
-    norm=0.0;
-    for (dim=0; dim<3; dim++) norm+=sqr(chem->beamdir[dim]);
-    norm=sqrt(norm);
-    if (norm==0.0) SOAP_fatal_error(codex,"beamdir_x, beamdir_y and beamdir_z can not all be zero.");
-    for (dim=0; dim<3; dim++) chem->beamdir[dim]/=norm;
-    find_bool_var_from_codex(codex,"UNIFORMLEVELS",&chem->UNIFORMLEVELS);
-    chem->epslevel[0]=0.0;
-    if (chem->UNIFORMLEVELS){
-      for (j=1; j<=nb; j++) chem->epslevel[j]=(double)(j-1)/(double)(nb-1)*(chem->phigauge-chem->phicathode);
-    } else {
-      for (j=1; j<=nb; j++){
-        sprintf(varname,"epslevel%ld",j);
-        find_double_var_from_codex(codex,varname,&chem->epslevel[j]);
-      }
-      if (chem->epslevel[1]<0.0) SOAP_fatal_error(codex,"epslevel1 must not be negative.");
-      for (j=2; j<=nb; j++){
-        if (chem->epslevel[j]<=chem->epslevel[j-1])
-          SOAP_fatal_error(codex,"The levels epslevel1..epslevel%d must be in increasing order.",nb);
-      }
+    if (chem->BALLISTIC) for_ijk(gl->domain,is,js,ks,ie,je,ke){
+      l=_ai(gl,i,j,k);
+      norm=0.0;
+      for (dim=0; dim<nd; dim++) norm+=sqr(np[l].bs->ballisticline[dim]);
+      if (norm==0.0 && is_node_valid(np[l],TYPELEVEL_FLUID))
+        SOAP_fatal_error(codex,"The line of the ballistic electrons isn't set at the node i=%ld j=%ld k=%ld. Within %s(), call FindBallisticElectronLinesFromCathode() or SetBallisticElectronLines() for all the fluid nodes.",i,j,k,_CHEM_ACTIONNAME);
     }
+    chem->epslevel[0]=0.0;
+    for (j=1; j<=nb; j++){
+      sprintf(varname,"epslevel[%ld]",j);
+      find_double_var_from_codex(codex,varname,&chem->epslevel[j]);
+    }
+    if (chem->epslevel[1]<0.0) SOAP_fatal_error(codex,"epslevel[1] must not be negative.");
+    for (j=2; j<=nb; j++){
+      if (chem->epslevel[j]<=chem->epslevel[j-1])
+        SOAP_fatal_error(codex,"The levels epslevel[1]..epslevel[%d] must be in increasing order.",nb);
+    }
+    /* a birth below the lowest level would be given to group nb-1 with too little energy (find_g()) */
+    if (chem->phicathode<chem->phigauge-chem->epslevel[nb]-1e-9*(chem->phigauge-chem->phicathode))
+      SOAP_fatal_error(codex,"The cathode (phicathode=%E V) is below the lowest level (phigauge-epslevel[%d]=%E V): increase epslevel[%d].",
+                       chem->phicathode,nb,chem->phigauge-chem->epslevel[nb],nb);
     find_group_geometry(gl);
     build_tables(gl);
 
@@ -346,7 +388,7 @@ static void find_g(gl_t *gl, double phibirth, double *g, double *dgdphibirth){
 
 
 /* runaway fraction f_run(E,eps) of an isotropic electron of energy eps (eV), Eqs. (13)-(15), and its derivative
-   with respect to N_Ar; En is the component of E along beamdir, the field accelerating the groups where En<0;
+   with respect to N_Ar; En is the component of E along the line of the groups, the field accelerating the groups where En<0;
    without ballistic electrons, no electron runs away */
 void find_frun(gl_t *gl, double En, double NAr, double eps, double *frun, double *dfrundNAr){
   double Ec,x,B,dBdNAr,beta,dbetadNAr,back,y;
@@ -673,12 +715,10 @@ static void find_W_Q_parent2026(np_t np, gl_t *gl, spec_t rhok, double T, double
   phi=_phi(np,gl);
   find_E(np,gl,E);
   Emag=0.0;
-  En=0.0;
-  for (dim=0; dim<3; dim++) {
-    Emag+=sqr(E[dim]);
-    En+=E[dim]*gl->model.chem.beamdir[dim];
-  }
+  for (dim=0; dim<3; dim++) Emag+=sqr(E[dim]);
   Emag=sqrt(Emag);
+  En=0.0;
+  for (dim=0; dim<nd; dim++) En+=E[dim]*np.bs->ballisticline[dim];
   epsborn=gl->model.chem.epsborn;
   epssub=gl->model.chem.epssub;
 

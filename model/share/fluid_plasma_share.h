@@ -78,7 +78,8 @@ void find_dQbeam_dU(np_t np, gl_t *gl, flux_t dQbeamdU);
    The chem module must provide (see model/chem/_chem.h):
      - nb ballistic groups, with the species ordered as the bulk electrons (speceminus=0), the groups 1 to nb,
        and then the heavy species; specegroup(j) is the species of group j
-     - in gl->model.chem: BALLISTIC, beamdir, epsborn, kturnmax, phiemit and the potential windows phimid, Deltaphi and r
+     - in gl->model.chem: BALLISTIC, epsborn, kturnmax, phiemit and the potential windows phimid, Deltaphi and r
+     - within its action, the setting of the lines np.bs->ballisticline at all the fluid nodes if BALLISTIC=TRUE
      - numQballistic, QB_BULKGAIN, QB_BULKLOSS, QB_GROUPLOSS, QB_GROUPGAIN and find_Q_ballistic()
 
    The fluid module must provide:
@@ -91,6 +92,10 @@ void find_dQbeam_dU(np_t np, gl_t *gl, flux_t dQbeamdU);
    in find_nuk_eta_kappak_muk(), and no mobility in find_dmuk_from_rhok_Tk_Ek(). */
 
 #if defined(_CHEM_BALLISTIC) && defined(_FLUID_PLASMA)
+
+  /* lines followed by the ballistic electrons, in np.bs->ballisticline */
+
+  void find_ballisticlines_from_cathode(np_t *np, gl_t *gl, zone_t zone, zone_t cathode, double d);
 
   /* potentials, energies and speeds of the groups */
 

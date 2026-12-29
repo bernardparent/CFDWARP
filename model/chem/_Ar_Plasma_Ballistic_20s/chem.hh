@@ -110,10 +110,8 @@ typedef struct {
   double epsOPB;           /* eV, shape parameter of the energy distribution of the secondaries, Eq. (28) */
   double epspair,epssub;   /* eV, of the ionization after de-beaming, Eq. (41) and Reaction 8 */
   double kfactReaction7;   /* factor multiplying the rate coefficient of Reaction 7 */
-  bool UNIFORMLEVELS;
   bool BALLISTIC;          /* FALSE: no ballistic electrons, the model collapses to the fluid LEA model */
   double epslevel[nb+1];   /* levels in eV, epslevel[1..nb] (Eq. 2 of parent2026) */
-  EXM_vec3D_t beamdir;     /* unit vector along which the ballistic groups travel */
   /* the following are computed from the above once the control file is read */
   double philo[nb+1],phihi[nb+1],phimid[nb+1],Deltaphi[nb+1],r[nb+1];
   double phiemit,epsborn;

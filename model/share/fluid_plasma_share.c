@@ -324,10 +324,211 @@ double _Vk_drift_perp_to_bdry(np_t *np, gl_t *gl, long lA, long lB, long lC, lon
 
 #if defined(_CHEM_BALLISTIC) && defined(_FLUID_PLASMA)
 
-/* unit vector along which the ballistic groups travel */
-static void find_beamdir(gl_t *gl, EXM_vec3D_t beamdir){
-  long dim;
-  for (dim=0; dim<3; dim++) beamdir[dim]=gl->model.chem.beamdir[dim];
+/* sets np.bs->ballisticline, the unit vector along the line followed by the ballistic electrons, at the fluid nodes of the zone.
+   The lines are straight and start from the wall nodes of the cathode zone. They are normal to the cathode, except at a distance
+   s<d from its edges, where they are tilted away from it by the angle A*(1-sqrt(s/d))^2.5, with d the sheath thickness in m,
+   A=min(beta,47.5deg*sqrt(sin(beta/2))), and beta the angle between the normal to the cathode and the wall that follows the edge
+   (90deg for a flat wall, 180deg for a cathode on top of a body). A convex corner with the cathode on both sides is an edge
+   followed by a wall along the bisector. In 3D, the tilts due to all the elements of the edges are summed.
+   Where several lines cross, the shortest prevails; where there is none, the line comes from the closest point of the cathode */
+void find_ballisticlines_from_cathode(np_t *np, gl_t *gl, zone_t zone, zone_t cathode, double d){
+  typedef struct {
+    double WALL;                      /* 1 for a wall node of the cathode, 0 otherwise */
+    EXM_vec3D_t x,N,D;                /* position, unit normal, unit vector along the line */
+    EXM_vec3D_t n;                    /* unit normal to the part of the wall next to the node on the side + of i, j, k */
+    EXM_vec3D_t f[nd][nd],m[nd][nd];  /* edge of the face on the side theta of the node, left along dim: unit normal, and unit
+                                         vector leaving the cathode times A */
+    EXM_vec3D_t e[nd];                /* unit normal to the symmetry plane or the wall on which the cathode ends along dim */
+  } start_t;
+  start_t *start,*A,*B,*C,*E;
+  EXM_vec3D_t x,r,t,u,p[2][3];
+  zone_t cathodelocal;
+  dim_t n;
+  long i,j,k,l,lF,lin,lout,cnt,num,m,m2,dim,dim2,theta,sgn,s,step[3];
+  double alpha,beta,dist,distmin,w,wsum,a11,a12,a22,b1,b2,f1,f2;
+  bool FOUND;
+  int REACHED;
+#ifdef _3D
+  long dim3;
+#endif
+
+  /* the wall nodes of the cathode zone, surrounded by one layer of unused elements */
+  step[2]=if3DL(1)ifn3DL(0);
+  step[1]=if3DL((cathode.ke-cathode.ks+3))ifn3DL(1);
+  step[0]=step[1]*(cathode.je-cathode.js+3);
+  num=step[0]*(cathode.ie-cathode.is+3);
+  start=(start_t *)calloc(num,sizeof(start_t));
+  if (start==NULL) fatal_error("Not enough memory in find_ballisticlines_from_cathode().");
+  #define _start(i,j,k) (start+(i-cathode.is+1)*step[0]+(j-cathode.js+1)*step[1]+(k-cathode.ks+1)*step[2])
+  #define is_cathode(l) (is_node_bdry(np[l],TYPELEVEL_FLUID) && is_node_in_zone_2(l,gl,cathode))
+
+  find_zone_intersection(cathode,gl->domain,&cathodelocal);
+  for_ijk(cathodelocal,is,js,ks,ie,je,ke){
+    l=_ai(gl,i,j,k);
+    if (is_node_inner(np[l],TYPELEVEL_FLUID)) fatal_error("The cathode zone given to FindBallisticElectronLinesFromCathode() "
+      "includes the inner node %ld"if2DL(",%ld")if3DL(",%ld")"; it must hold only boundary nodes and unused nodes.",i,j,k);
+    if (!is_cathode(l)) continue;
+    A=_start(i,j,k);
+    A->WALL=1.0;
+    for (dim=0; dim<nd; dim++) A->x[dim]=_x(np[l],dim);
+    /* normal, if the node isn't on a corner, and if the wall on the side + is part of the cathode */
+    FOUND=is_node_bdry_with_single_direc(np,gl,l,TYPELEVEL_FLUID) && find_bdry_direc(np,gl,l,TYPELEVEL_FLUID,&theta,&sgn);
+    for (dim=0; dim<nd; dim++) if (is_node_bdry(np[_al(gl,l,dim,+1)],TYPELEVEL_FLUID) && !is_cathode(_al(gl,l,dim,+1))) FOUND=FALSE;
+    if (FOUND && find_unit_vector_normal_to_boundary_plane(np,gl,l,_al(gl,l,theta,sgn),_al(gl,l,theta,2*sgn),TYPELEVEL_FLUID,n)){
+      for (dim=0; dim<nd; dim++) A->n[dim]=n[dim];
+    }
+    /* edges, where the node after l along dim isn't part of the cathode */
+    for (theta=0; theta<nd; theta++) for (sgn=-1; sgn<=1; sgn+=2) for (dim=0; dim<nd; dim++) for (s=-1; s<=1; s+=2){
+      lF=_al(gl,l,theta,sgn);
+      lin=_al(gl,l,dim,-s);
+      lout=_al(gl,l,dim,+s);
+      if (dim==theta || !is_node_valid(np[lF],TYPELEVEL_FLUID) || is_cathode(lF) || !is_cathode(lin) || is_cathode(lout)) continue;
+      FOUND=is_node_valid(np[lout],TYPELEVEL_FLUID);
+      if (is_node_valid(np[_al(gl,l,theta,-sgn)],TYPELEVEL_FLUID)) lout=_al(gl,l,theta,-sgn);
+      for (dim2=0; dim2<3; dim2++){
+        r[dim2]=dim2<nd?_x(np[l],dim2)-_x(np[lin],dim2):0.0;
+        u[dim2]=dim2<nd?_x(np[lout],dim2)-_x(np[l],dim2):0.0;
+        t[dim2]=dim2<nd?_x(np[lF],dim2)-_x(np[l],dim2):0.0;
+      }
+#ifdef _3D
+      /* r must be normal to the edge */
+      dim3=3-theta-dim;
+      for (dim2=0; dim2<3; dim2++) x[dim2]=_x(np[_al(gl,l,dim3,is_cathode(_al(gl,l,dim3,+1))?+1:0)],dim2)
+                                          -_x(np[_al(gl,l,dim3,is_cathode(_al(gl,l,dim3,-1))?-1:0)],dim2);
+      w=EXM_dot_product(r,x)/notzero(EXM_dot_product(x,x),1e-99);
+      for (dim2=0; dim2<3; dim2++) r[dim2]-=w*x[dim2];
+#endif
+      EXM_normalize_vector(r,r);
+      if (FOUND) {
+        w=EXM_dot_product(t,r);
+        for (dim2=0; dim2<3; dim2++) t[dim2]-=w*r[dim2];
+        EXM_normalize_vector(t,A->f[theta][dim]);
+        EXM_normalize_vector(u,u);
+        beta=acos(max(-1.0,min(1.0,EXM_dot_product(A->f[theta][dim],u))));
+        if (is_cathode(lout)) beta=max(0.0,0.5*beta-0.25*pi);
+        for (dim2=0; dim2<3; dim2++) A->m[theta][dim][dim2]=r[dim2]*min(beta,47.5*pi/180.0*sqrt(sin(0.5*beta)));
+      } else {
+        for (dim2=0; dim2<3; dim2++) A->e[dim][dim2]=r[dim2];
+      }
+    }
+  }
+#ifdef DISTMPI
+  MPI_Allreduce(MPI_IN_PLACE,start,num*sizeof(start_t)/sizeof(double),MPI_DOUBLE,MPI_SUM,MPI_COMM_WORLD);
+#endif
+
+  /* lines at the wall nodes of the cathode */
+#ifdef OPENMPTHREADS
+#pragma omp parallel for private(cnt,A,B,C,m,m2,s,dim,theta,r,t,u,x,alpha,dist,distmin,w,wsum) schedule(dynamic)
+#endif
+  for (cnt=0; cnt<num; cnt++){
+    A=start+cnt;
+    if (A->WALL==0.0) continue;
+    /* average of the normals on the sides + and - of the node or, where they are unknown (edges and corners), of those of the
+       closest nodes B */
+    for (dim=0; dim<3; dim++) x[dim]=0.0;
+    for (s=0; s<=nd && EXM_vector_magnitude(x)==0.0; s++){
+      for (m=0; m<27; m++) for (m2=0; m2<8; m2++){
+        if (labs(m%3-1)+labs(m/3%3-1)+labs(m/9-1)!=s || (m%3!=1 && m2%2) || (m/3%3!=1 && m2/2%2) || (m/9!=1 && m2/4)) continue;
+        B=A+(m%3-1)*step[0]+(m/3%3-1)*step[1]+(m/9-1)*step[2];
+        C=B-(m2%2)*step[0]-(m2/2%2)*step[1]-(m2/4)*step[2];
+        if (EXM_dot_product(B->n,C->n)>0.5) for (dim=0; dim<3; dim++) x[dim]+=C->n[dim];
+      }
+    }
+    if (EXM_vector_magnitude(x)==0.0) fatal_error("The cathode given to FindBallisticElectronLinesFromCathode() must have at least 2 nodes along each side of its walls.");
+    EXM_normalize_vector(x,x);
+    for (dim=0; dim<3; dim++){
+      A->N[dim]=x[dim];
+      t[dim]=0.0;
+    }
+    wsum=0.0;
+    distmin=1.0;
+    for (B=start; B<start+num; B++) if (B->WALL>0.0) for (theta=0; theta<nd; theta++) for (m=0; m<nd; m++){
+      if (EXM_dot_product(B->f[theta][m],A->N)<0.5) continue;
+      /* in 3D, integrate along the edge between B and its two neighbors C, with points clustered at B; the weight is such that
+         the result is the one in 2D if the edge is straight */
+      for (s=0; s<if3DL(8)ifn3DL(1); s++){
+        C=B+(s/4*2-1)*step[3-theta-m];
+        w=if3DL((s%4+0.5)/4.0)ifn3DL(0.0);
+        for (dim=0; dim<3; dim++){
+          u[dim]=(A->x[dim]-B->x[dim])/d;
+          x[dim]=(C->x[dim]-B->x[dim])/d;
+          r[dim]=u[dim]-0.5*w*w*x[dim];
+        }
+        dist=EXM_vector_magnitude(r);
+        if (C->WALL==0.0 || dist>=1.0) continue;
+        distmin=min(distmin,EXM_vector_magnitude(u));
+        w=if3DL(0.25*w*EXM_vector_magnitude(x)*1.0917/sqrt(dist)*pow(1.0-pow(dist,0.3406),2.0405))ifn3DL(pow(1.0-sqrt(dist),2.5));
+        wsum+=w;
+        for (dim=0; dim<nd; dim++) t[dim]+=w*B->m[theta][m][dim];
+      }
+    }
+    /* the edge may continue beyond a symmetry plane */
+    if (wsum>0.0) for (dim=0; dim<nd; dim++) t[dim]*=max(1.0,pow(1.0-sqrt(distmin),2.5)/wsum);
+    /* no tilt along the normals to the cathode and to the symmetry planes */
+    for (m=0; m<=nd; m++){
+      for (dim=0; dim<3; dim++) x[dim]=m<nd?A->e[m][dim]:A->N[dim];
+      w=EXM_dot_product(t,x);
+      for (dim=0; dim<3; dim++) t[dim]-=w*x[dim];
+    }
+    alpha=EXM_vector_magnitude(t);
+    for (dim=0; dim<3; dim++) A->D[dim]=cos(alpha)*A->N[dim]+sin(alpha)*t[dim]/notzero(alpha,1e-99);
+  }
+
+  /* line of each fluid node */
+  find_zone_intersection(zone,gl->domain_lim,&zone);
+#ifdef OPENMPTHREADS
+#pragma omp parallel for private(i,j,k,l,A,B,C,E,m,m2,s,dim,cnt,REACHED,p,r,t,u,w,a11,a12,a22,b1,b2,f1,f2,dist,distmin) schedule(dynamic)
+#endif
+  for (i=zone.is; i<=zone.ie; i++) for_2DL(j,zone.js,zone.je) for_3DL(k,zone.ks,zone.ke){
+    l=_ai(gl,i,j,k);
+    if (!is_node_valid(np[l],TYPELEVEL_FLUID)) continue;
+    if (is_cathode(l)){
+      for (dim=0; dim<nd; dim++) np[l].bs->ballisticline[dim]=_start(i,j,k)->D[dim];
+      continue;
+    }
+    distmin=1e99;
+    /* search the triangles ABC of the cathode (in 2D, C=A) for the point A+f1*(B-A)+f2*(C-A) from which starts the line that
+       reaches the node (REACHED=TRUE), or that is the closest to the node (REACHED=FALSE) */
+    for (A=start; A<start+num; A++) if (A->WALL>0.0) for (m=0; m<2; m++) for (m2=m+1; m2<3; m2++) for (s=0; s<4; s++){
+      B=A+(s%2*2-1)*step[m];
+      C=A+(s/2*2-1)*step[m2];
+      if (B->WALL*C->WALL*(B+(C-A))->WALL==0.0) continue;
+      for (cnt=0; cnt<3; cnt++){
+        E=cnt==0?A:(cnt==1?B:C);
+        /* vectors from the corner to the node, and from the line to the node in the plane normal to A->N */
+        for (dim=0; dim<3; dim++) p[FALSE][cnt][dim]=(dim<nd?_x(np[l],dim):0.0)-E->x[dim];
+        w=EXM_dot_product(p[FALSE][cnt],A->N)/max(1e-3,EXM_dot_product(E->D,A->N));
+        for (dim=0; dim<3; dim++) p[TRUE][cnt][dim]=p[FALSE][cnt][dim]-w*E->D[dim];
+      }
+      for (REACHED=FALSE; REACHED<=TRUE; REACHED++){
+        for (dim=0; dim<3; dim++){
+          t[dim]=p[REACHED][0][dim]-p[REACHED][1][dim];
+          u[dim]=p[REACHED][0][dim]-p[REACHED][2][dim];
+        }
+        a11=notzero(EXM_dot_product(t,t),1e-99);
+        a12=EXM_dot_product(t,u);
+        a22=if3DL(notzero(EXM_dot_product(u,u),1e-99))ifn3DL(1.0);
+        b1=EXM_dot_product(t,p[REACHED][0]);
+        b2=EXM_dot_product(u,p[REACHED][0]);
+        f1=max(0.0,min(1.0,(a22*b1-a12*b2)/notzero(a11*a22-a12*a12,1e-99)));
+        f2=max(0.0,min(1.0-f1,(b2-f1*a12)/a22));
+        f1=max(0.0,min(1.0-f2,(b1-f2*a12)/a11));
+        for (dim=0; dim<3; dim++){
+          r[dim]=p[REACHED][0][dim]-f1*t[dim]-f2*u[dim];
+          u[dim]=p[FALSE][0][dim]-f1*(B->x[dim]-A->x[dim])-f2*(C->x[dim]-A->x[dim]);
+        }
+        dist=EXM_vector_magnitude(u);
+        if (REACHED && (EXM_vector_magnitude(r)>1e-3*dist || EXM_dot_product(p[FALSE][0],A->N)<0.0)) continue;
+        if (!REACHED) dist+=1e10; /* any line that reaches the node has the priority */
+        if (dist<distmin){
+          distmin=dist;
+          EXM_normalize_vector(u,u);
+          for (dim=0; dim<nd; dim++) np[l].bs->ballisticline[dim]=u[dim];
+        }
+      }
+    }
+  }
+  free(start);
 }
 
 
@@ -381,41 +582,32 @@ bool _is_ballistic_group(long spec){
 }
 
 
-/* contravariant speed V_eb n.X of the ballistic group spec along theta, given the metrics X[dim]=X_theta,dim
-   at the potential phi; the group travels at the speed of Eq. (8) of parent2026 along the unit vector n
-   set by beamdir_x, beamdir_y and beamdir_z in the chem action */
-static double _Vstar_ballistic_group(gl_t *gl, long spec, double phi, double *X){
-  EXM_vec3D_t n;
+/* contravariant speed V_eb n.X of the ballistic group spec at node l along theta, given the metrics X[dim]=X_theta,dim; the
+   group travels at the speed of Eq. (8) of parent2026 along the unit vector n=np[l].bs->ballisticline */
+static double _Vstar_ballistic_group(np_t *np, gl_t *gl, long l, long spec, double *X){
   double nstar;
   long dim;
-  find_beamdir(gl, n);
   nstar=0.0;
-  for (dim=0; dim<nd; dim++) nstar+=n[dim]*X[dim];
-  return(_Ve_group(gl,spec,phi)*nstar);
+  for (dim=0; dim<nd; dim++) nstar+=np[l].bs->ballisticline[dim]*X[dim];
+  return(_Ve_group(gl,spec,_phi(np[l],gl))*nstar);
 }
 
 
 /* contravariant current of the ballistic groups (beam convection only) between node l and node _al(gl,l,theta,+1),
-   upwinded as in find_Dstar_interface(); added to the total current in _Jtstar_interface() so that the Ohm-based
+   each of the two nodes giving only what leaves it through the interface, as the lines may diverge or converge; added to the total current in _Jtstar_interface() so that the Ohm-based
    potential equation sees the beams; it is not part of _Jstar_interface(), so E.J does not include the work done
    on the groups, whose energy reaches the total energy through Qbeam and the thresholds instead */
 double _Jstar_ballistic_groups_interface(np_t *np, gl_t *gl, metrics_t metrics, long l, long theta){
-  long k,lR,lup;
-  double Vbstar,Jstar;
+  long k,lR;
+  double Jstar;
 
   lR=_al(gl,l,theta,+1);
   Jstar=0.0;
   if (is_node_valid(np[l],TYPELEVEL_FLUID) && is_node_valid(np[lR],TYPELEVEL_FLUID)){
     for (k=0; k<ncs; k++){
-      if (_is_ballistic_group(k)) {
-        lup=l;
-        Vbstar=_Vstar_ballistic_group(gl,k,_phi(np[l],gl),metrics.X2[theta]);
-        if (Vbstar<0.0) {
-          lup=lR;
-          Vbstar=_Vstar_ballistic_group(gl,k,_phi(np[lR],gl),metrics.X2[theta]);
-        }
-        Jstar+=_C(k)*_Nk(np[lup],gl,k)*Vbstar;
-      }
+      if (_is_ballistic_group(k)) 
+        Jstar+=_C(k)*(max(0.0,_Vstar_ballistic_group(np,gl,l,k,metrics.X2[theta]))*_Nk(np[l],gl,k)
+                     +min(0.0,_Vstar_ballistic_group(np,gl,lR,k,metrics.X2[theta]))*_Nk(np[lR],gl,k));
     }
   }
   return(Jstar);
@@ -458,7 +650,7 @@ static void add_Dstarmat_ballistic_groups(np_t *np, gl_t *gl, long l, long theta
   long dim,k;
   for (dim=0; dim<nd; dim++) X[dim]=_X(np[l],theta,dim);
   for (k=0; k<ncs; k++){
-    if (_is_ballistic_group(k)) Dstar[k][k]+=_Vstar_ballistic_group(gl,k,_phi(np[l],gl),X);
+    if (_is_ballistic_group(k)) Dstar[k][k]+=_Vstar_ballistic_group(np,gl,l,k,X);
   }
 }
 
@@ -475,16 +667,18 @@ static void set_Dstarmat_to_zero_except_ballistic_groups(sqmat_t Dstar){
 }
 
 
-/* beam convection of the ballistic groups at the interface between lL and lR, with the speed of the upwind node,
-   added to the vector Dstar of find_Dstar_interface() */
+/* beam convection of the ballistic groups at the interface between lL and lR, added to the vector Dstar of
+   find_Dstar_interface(): the speed that gives the flux of _Jstar_ballistic_groups_interface() once multiplied by the density
+   of the upwind node */
 static void add_Dstar_interface_ballistic_groups(np_t *np, gl_t *gl, long lL, long lR, metrics_t metrics, long theta, flux_t Dstar){
-  double Vbstar;
+  double VstarN,Nk;
   long k;
   for (k=0; k<ncs; k++){
     if (_is_ballistic_group(k)) {
-      Vbstar=_Vstar_ballistic_group(gl,k,_phi(np[lL],gl),metrics.X2[theta]);
-      if (Vbstar<0.0) Vbstar=_Vstar_ballistic_group(gl,k,_phi(np[lR],gl),metrics.X2[theta]);
-      Dstar[k]+=Vbstar;
+      VstarN=max(0.0,_Vstar_ballistic_group(np,gl,lL,k,metrics.X2[theta]))*_Nk(np[lL],gl,k)
+            +min(0.0,_Vstar_ballistic_group(np,gl,lR,k,metrics.X2[theta]))*_Nk(np[lR],gl,k);
+      Nk=_Nk(np[VstarN>=0.0?lL:lR],gl,k);
+      if (Nk>0.0) Dstar[k]+=VstarN/Nk;
     }
   }
 }
@@ -494,7 +688,7 @@ static void add_Dstar_interface_ballistic_groups(np_t *np, gl_t *gl, long lL, lo
 static void add_Dstar_ballistic_groups(np_t *np, gl_t *gl, long l, metrics_t metricsint, long theta, flux_t Dstar){
   long k;
   for (k=0; k<ncs; k++){
-    if (_is_ballistic_group(k)) Dstar[k]+=_Vstar_ballistic_group(gl,k,_phi(np[l],gl),metricsint.X2[theta]);
+    if (_is_ballistic_group(k)) Dstar[k]+=_Vstar_ballistic_group(np,gl,l,k,metricsint.X2[theta]);
   }
 }
 
@@ -1775,26 +1969,24 @@ void add_dSchem_dU_ballistic(np_t *np, gl_t *gl, long l, spec_t rhok, double T, 
 
 
 /* electron densities Nk at the cathode wall node lA, once those of the ions are set: with ballistic electrons, the
-   secondary electrons of an electrode that the beam direction enters all go to the emission group nb, whose flux normal
-   to the wall is gamma times the ion flux to the wall (Eq. (70) of parent2026); the bulk and the volumetric groups receive
-   nothing from the cathode (Eq. (71)); those of a dielectric wall or of a wall that the beam direction does not enter go
+   secondary electrons of an electrode from which the lines of the ballistic electrons start all go to the emission group nb,
+   whose flux normal to the wall is gamma times the ion flux to the wall (Eq. (70) of parent2026); the bulk and the volumetric
+   groups receive nothing from the cathode (Eq. (71)); those of a dielectric wall or of a wall from which no line starts go
    to the bulk, as without ballistic electrons; gamma is the secondary emission coefficient of the wall */
 void update_Nk_electrons_at_cathode_ballistic(np_t *np, gl_t *gl, long lA, long lB, long lC, long theta, long thetasgn, double gamma, spec_t Nk){
-  double Gammai,Vemitn,beamdirn,Newall,relaxNe_bdry;
+  double Gammai,Vemitn,linen,Newall,relaxNe_bdry;
   long dim,spec;
   dim_t n;
-  EXM_vec3D_t beamdir;
 
   relaxNe_bdry=gl->cycle.fluid.relaxNe_bdry;
-  beamdirn=0.0;
+  linen=0.0;
   if (gl->model.chem.BALLISTIC && !is_node_bdry_dielectric(np[lA])){
     if (!find_unit_vector_normal_to_boundary_plane(np, gl, lA, lB, lC, TYPELEVEL_FLUID_WORK, n))
       fatal_error("Problem finding the unit vector normal to the cathode in update_Nk_electrons_at_cathode_ballistic().");
-    find_beamdir(gl, beamdir);
-    for (dim=0; dim<nd; dim++) beamdirn+=beamdir[dim]*n[dim];
+    for (dim=0; dim<nd; dim++) linen+=np[lA].bs->ballisticline[dim]*n[dim];
   }
-  if (beamdirn<=0.0){
-    /* without ballistic electrons, or at a dielectric wall or a wall that the beam direction does not enter, the
+  if (linen<=1e-6){
+    /* without ballistic electrons, or at a dielectric wall or a wall from which no line starts, the
        secondary electrons go to the bulk, whose drift flux is then gamma times the ion drift flux, as in the
        drift-diffusion model; the groups receive nothing */
     Newall=0.0;
@@ -1814,7 +2006,7 @@ void update_Nk_electrons_at_cathode_ballistic(np_t *np, gl_t *gl, long lA, long 
       if (speciestype[spec]==SPECIES_IONPLUS) 
         Gammai+=Nk[spec]*max(0.0,_Vk_drift_perp_to_bdry(np, gl, lA, lB, lC, theta, thetasgn, spec));
     }
-    Vemitn=_Ve_group(gl,specegroup(nb),_phi(np[lA],gl))*beamdirn;
+    Vemitn=_Ve_group(gl,specegroup(nb),_phi(np[lA],gl))*linen;
     if (Vemitn<=0.0) fatal_error("The emission group has no speed at the cathode: the potential there must be above phicathode-epsemit.");
     for (spec=0; spec<ns; spec++){
       if (speciestype[spec]==SPECIES_ELECTRON){
@@ -1835,33 +2027,31 @@ void update_Nk_electrons_at_anode_ballistic(np_t *np, gl_t *gl, long lA, long lB
 
 
 /* densities Nk of the ballistic groups at the wall node lA of any wall, electrode or dielectric, once those of the ions
-   are set; with BALLISTIC=TRUE, they follow the beam direction and not the cathode/anode test that sets the bulk
-   electrons and the ions: where the beam goes toward the wall or along it (beamdir.n<=0, with n the unit vector normal
-   to the wall pointing toward the fluid), the groups are upwinded and have a zero gradient; where the beam leaves the
-   wall (beamdir.n>0), the groups flow in: at an electrode, the flux of the emission group normal to the wall is gamma
+   are set; with BALLISTIC=TRUE, they follow the line t=np[lA].bs->ballisticline and not the cathode/anode test that sets the
+   bulk electrons and the ions: where the line goes toward the wall or along it (t.n<=0, with n the unit vector normal
+   to the wall pointing toward the fluid), the groups are upwinded and have a zero gradient; where the line leaves the
+   wall (t.n>0), the groups flow in: at an electrode, the flux of the emission group normal to the wall is gamma
    times the ion flux to the wall (Eq. (70) of parent2026) and the other groups are relaxed to 0; at a dielectric wall,
    all groups are relaxed to 0; gamma is the secondary emission coefficient of the wall */
 void update_Nk_ballistic_groups_at_wall(np_t *np, gl_t *gl, long lA, long lB, long lC, long theta, long thetasgn, double gamma, spec_t Nk){
-  double Gammai,Vemitn,beamdirn,Newall,relaxNe_bdry;
+  double Gammai,Vemitn,linen,Newall,relaxNe_bdry;
   long dim,spec;
   bool DIELECTRIC;
   dim_t n;
-  EXM_vec3D_t beamdir;
 
   if (!gl->model.chem.BALLISTIC) return;
   if (!find_unit_vector_normal_to_boundary_plane(np, gl, lA, lB, lC, TYPELEVEL_FLUID_WORK, n))
     fatal_error("Problem finding the unit vector normal to the wall in update_Nk_ballistic_groups_at_wall().");
-  find_beamdir(gl, beamdir);
-  beamdirn=0.0;
-  for (dim=0; dim<nd; dim++) beamdirn+=beamdir[dim]*n[dim];
+  linen=0.0;
+  for (dim=0; dim<nd; dim++) linen+=np[lA].bs->ballisticline[dim]*n[dim];
 
-  if (beamdirn<=0.0){
-    /* the beam goes toward the wall or along it: upwinded, zero gradient */
+  if (linen<=1e-6){
+    /* the line goes toward the wall or along it: upwinded, zero gradient */
     for (spec=0; spec<ns; spec++){
       if (_is_ballistic_group(spec)) Nk[spec]=_Nk(np[lB],gl,spec);
     }
   } else {
-    /* the beam leaves the wall: the groups flow in */
+    /* the line leaves the wall: the groups flow in */
     relaxNe_bdry=gl->cycle.fluid.relaxNe_bdry;
     DIELECTRIC=is_node_bdry_dielectric(np[lA]);
     Gammai=0.0;
@@ -1871,7 +2061,7 @@ void update_Nk_ballistic_groups_at_wall(np_t *np, gl_t *gl, long lA, long lB, lo
         if (speciestype[spec]==SPECIES_IONPLUS)
           Gammai+=Nk[spec]*max(0.0,_Vk_drift_perp_to_bdry(np, gl, lA, lB, lC, theta, thetasgn, spec));
       }
-      Vemitn=_Ve_group(gl,specegroup(nb),_phi(np[lA],gl))*beamdirn;
+      Vemitn=_Ve_group(gl,specegroup(nb),_phi(np[lA],gl))*linen;
       if (Vemitn<=0.0) fatal_error("The emission group has no speed at the cathode: the potential there must be above phicathode-epsemit.");
     }
     for (spec=0; spec<ns; spec++){
@@ -1886,13 +2076,15 @@ void update_Nk_ballistic_groups_at_wall(np_t *np, gl_t *gl, long lA, long lB, lo
 
 /* names of the numpostvarballistic post variables of the ballistic groups, varnum=0..numpostvarballistic-1: the kinetic
    energy in eV and the speed in m/s of each group, the total electron number density in 1/m3, the mean energy of all
-   the electrons in eV, and the current density of the ballistic groups along beamdir in A/m2 */
+   the electrons in eV, the current density in A/m2 of the ballistic groups along the line that they follow, and the
+   components of the unit vector along this line */
 void find_post_variable_name_ballistic(long varnum, char *varname){
   if (varnum>=0 && varnum<nb) sprintf(varname,"eps_e%ld",varnum+1);
   if (varnum>=nb && varnum<2*nb) sprintf(varname,"V_e%ld",varnum-nb+1);
   if (varnum==2*nb) sprintf(varname,"Ne_total");
   if (varnum==2*nb+1) sprintf(varname,"eps_mean");
   if (varnum==2*nb+2) sprintf(varname,"J_beam");
+  if (varnum>=2*nb+3 && varnum<2*nb+3+nd) sprintf(varname,"ballisticline[%ld]",varnum-2*nb-3);
 }
 
 
@@ -1917,6 +2109,7 @@ void find_post_variable_value_ballistic(np_t *np, long l, gl_t *gl, long varnum,
     if (varnum==2*nb) *varvalue=Ne;
     if (varnum==2*nb+1) *varvalue=epssum/notzero(Ne,1e-99);
     if (varnum==2*nb+2) *varvalue=Jbeam;
+    if (varnum>=2*nb+3 && varnum<2*nb+3+nd) *varvalue=np[l].bs->ballisticline[varnum-2*nb-3];
   }
 }
 

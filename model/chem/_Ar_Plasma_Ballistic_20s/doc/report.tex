@@ -101,7 +101,7 @@ $$
 \phi^{\rm mid}_j=\tfrac{1}{2}\left(\phi^{\rm lo}_j+\phi^{\rm hi}_j\right),\qquad
 \Delta\phi_j=\phi^{\rm hi}_j-\phi^{\rm lo}_j
 $$
-When {\tt UNIFORMLEVELS} is set, the levels are spaced uniformly between 0 and $\phi_{\rm gauge}-\phi_{\rm cathode}$; otherwise they are given one by one in the control file. According to Ref.~\cite{arxiv:2026:parent}, about one group per 25~V of cathode fall keeps the current within 10\% of its converged value; the number of groups needed thus increases with the voltage. The window of the emission group reduces to a point [Eq.~(6)],
+The levels are given in the control file as {\tt epslevel[1]} to {\tt epslevel[}$n_{\rm b}${\tt ]}, uniform between 0 and $\phi_{\rm gauge}-\phi_{\rm cathode}$ in the default control file. The lowest level must not lie below the cathode, $\phi_{\rm gauge}-\varepsilon_{n_b}\le\phi_{\rm cathode}$, as an electron born below it would be given too little energy. When {\tt Model()} is called again within {\tt Cycle()} with a new $\phi_{\rm cathode}$, the levels either stay where they are, if they aren't listed, or follow the cathode, if they are set again as a function of $\phi_{\rm cathode}$; in both cases, $\phi_{\rm emit}$ follows the cathode. Levels that follow the cathode are physically sound only if the time step is much longer than the time the ballistic electrons take to cross the domain, because the electrons in flight are then assigned to new windows without any change in their density. With fixed levels, the windows below the cathode stay empty. According to Ref.~\cite{arxiv:2026:parent}, about one group per 25~V of cathode fall keeps the current within 10\% of its converged value; the number of groups needed thus increases with the voltage. The window of the emission group reduces to a point [Eq.~(6)],
 $$
 \phi^{\rm lo}_{n_b}=\phi^{\rm hi}_{n_b}=\phi^{\rm mid}_{n_b}=\phi_{\rm emit}=\phi_{\rm cathode}-\varepsilon_{\rm emit}
 $$
@@ -113,7 +113,25 @@ $$
 \varepsilon_{{\rm e}_j}=\max\left(0,\ \phi-\overline{\phi}_j(\phi)\right),\qquad
 V_{{\rm e}_j}=\sqrt{\frac{2\,|C_{\rm e}|\,\varepsilon_{{\rm e}_j}}{m_{\rm e}}}
 $$
-where the mean group potential $\overline{\phi}_j=\phi^{\rm mid}_j+\Delta\phi_j\,\xi_j(\phi)$ is the centroid of the birth potentials deposited into the group up to the potential $\phi$ [Eqs.~(22)--(23)], with $\xi_j$ the closed-form expressions of Eqs.~(98)--(99). For the emission group, $\overline{\phi}_{n_b}=\phi_{\rm emit}$. The groups travel along the unit vector set by {\tt beamdir} in the control file, and $E_n$ denotes the component of the electric field along that direction. The emission group receives the secondary electrons of an electrode that the direction {\tt beamdir} enters; those of a dielectric wall, or of a wall that {\tt beamdir} does not enter, go to the bulk electrons (fluid module).
+where the mean group potential $\overline{\phi}_j=\phi^{\rm mid}_j+\Delta\phi_j\,\xi_j(\phi)$ is the centroid of the birth potentials deposited into the group up to the potential $\phi$ [Eqs.~(22)--(23)], with $\xi_j$ the closed-form expressions of Eqs.~(98)--(99). For the emission group, $\overline{\phi}_{n_b}=\phi_{\rm emit}$. The groups travel along straight lines: each fluid node has a unit vector along the line that reaches it, and $E_n$ denotes the component of the electric field along that vector. The vectors do not depend on the solution, and are set in the control file by one of the following functions, which can be called several times (where the zones overlap, the last call prevails):
+\begin{itemize}
+\item {\tt FindBallisticElectronLinesFromCathode()}, with the arguments {\tt is,js,ks, ie,je,ke, cis,cjs,cks, cie,cje,cke, $d$}, finds the vectors within the first zone from the lines that start from the cathode, which consists of the walls within the second zone, with $d$ the thickness of the cathode sheath in m. In 2D, there are no $k$ indices. The cathode can have several faces and can be curved.
+\item {\tt SetBallisticElectronLines()}, with the arguments {\tt is,js,ks, ie,je,ke, $n_x$,$n_y$,$n_z$}, gives the direction $(n_x,n_y,n_z)$ to all the nodes of the zone ($n_z$ in 3D only; the vector is normalized when read).
+\end{itemize}
+
+Far from the edges of the cathode, the lines are normal to it. A line starting at a distance $s<d$ from a straight edge is tilted away from the cathode by the angle
+$$
+\theta(s)=A\left(1-\sqrt{s/d}\right)^{2.5},\qquad
+A=\min\left(\beta,\ 47.5^\circ\sqrt{\sin(\beta/2)}\right)
+$$
+where $\beta$ is the angle between the unit vector normal to the cathode and the wall that follows the edge: $90^\circ$ for a flat wall, $180^\circ$ for a cathode on top of a body, and $0$ for a wall perpendicular to the cathode or a symmetry plane, where the lines are not tilted. At a convex corner between two faces of the cathode, each face has an edge with $\beta$ equal to half of the angle between the normals of the two faces ($45^\circ$ for a square corner). These expressions come from the paths of electrons emitted by a cathode with edges, in a sheath that includes the space charge of the ions. In 3D, the tilts due to all the elements of the edges add up as vectors,
+$$
+\vec{\theta}=\int A\, H(r)\, \vec{m}\,{\rm d}l,\qquad
+H(r)=\frac{1.0917}{d}\sqrt{\frac{d}{r}}\left(1-\left(\frac{r}{d}\right)^{0.3406}\right)^{2.0405}\quad{\rm for}\ r<d
+$$
+with $r$ the distance to the element and $\vec{m}$ the unit vector tangent to the cathode, normal to the edge, and pointing out of the cathode; the angle $\theta(s)$ is recovered for a long straight edge. Where an edge ends on a symmetry plane or on a wall perpendicular to the cathode, the lines are not tilted towards that plane, and the sum of the weights $H\,{\rm d}l$ is not allowed to be less than for an edge that continues beyond it. A node reached by several lines is given the shortest one. A node that no line reaches, such as along the wall next to the cathode or in front of a concave corner, is given the direction from the closest point of the cathode to the node. The lines are not stopped by solid bodies located between the cathode and the node.
+
+The emission group receives the secondary electrons of an electrode from which the lines start; those of a dielectric wall, or of a wall from which no line starts, go to the bulk electrons (fluid module).
 
 \section{Partition of the electrons}\label{sec:partition}
 
@@ -209,7 +227,7 @@ $$
 $$
 with $\varepsilon_{\eb}$ in J in the last denominator. The electrons created have the energy $\varepsilon_{\rm sub}$. The constants $\varepsilon_{\rm pair}=25.35$~eV and $\varepsilon_{\rm sub}=4.455$~eV come from the Monte Carlo simulation of Ref.~\cite{arxiv:2026:parent}.
 
-\item In Reaction 9, the Coulomb drag of the bulk electrons moves the electrons of group $b$ to group $b'$, the most energetic volumetric group whose window lies entirely above the one of group $b$. For a volumetric group, $b'=b-1$. The electrons go to the bulk ($b'=0$, with $\varepsilon_{{\rm e}_0}\equiv0$) if there is no such group or if group $b'$ has no energy at the local potential. The stopping cross-section is [Eqs.~(47)--(49)]
+\item In Reaction 9, the Coulomb drag of the bulk electrons moves the electrons of group $b$ to group $b'$, the most energetic volumetric group whose window lies entirely above the one of group $b$. For a volumetric group, $b'=b-1$. For the emission group, whose potential $\phi_{\rm emit}$ may lie within a window when the levels don't follow the cathode, $b'$ is the most energetic group whose mean potential $\overline{\phi}_{b'}(\phi_{\rm gauge})$ is above $\phi_{\rm emit}$. The electrons go to the bulk ($b'=0$, with $\varepsilon_{{\rm e}_0}\equiv0$) if there is no such group or if group $b'$ has no energy, or at least as much energy as group $b$, at the local potential. The stopping cross-section is [Eqs.~(47)--(49)]
 $$
 S_{\rm ee}(\varepsilon)=\frac{C_{\rm e}^4\,\ln\Lambda}{8\pi\epsilon_0^2\,\varepsilon}\,\max\left[0,\ {\rm erf}\left(\sqrt{w}\right)-\frac{4}{\sqrt{\pi}}\sqrt{w}\,e^{-w}\right]
 $$
@@ -403,8 +421,7 @@ The parameters of the model are set in the {\tt ArPlasmaBallistic20s()} module o
     {\tt kfactReaction7} & $c_7$ & factor multiplying the rate coefficient of Reaction 7: 1 for the rate of Ref.~\cite{arxiv:2026:parent}, 0 (default) to turn it off\\
     {\tt kturnmax} & $k^{\rm turn}_{\rm max}$ & cap on the rate coefficient of Reaction 6, in 1/s\\
     {\tt Qbeamext} & $Q_{\rm b}$ & power deposited by the external electron beam in Reaction 10, in W/m$^3$; 0 for no beam\\
-    {\tt beamdir\_x}, {\tt \_y}, {\tt \_z} & & direction along which the ballistic groups travel (normalized when read)\\
-    {\tt UNIFORMLEVELS} & & {\tt TRUE} for levels uniform between 0 and $\phi_{\rm gauge}-\phi_{\rm cathode}$; if {\tt FALSE}, the levels are given as {\tt epslevel1} to {\tt epslevel}$n_{\rm b}$, in eV, in increasing order\\
+    {\tt epslevel[$j$]} & $\varepsilon_j$ & levels $j=1$ to $n_{\rm b}$, in eV, in increasing order, with $\varepsilon_1\ge0$ and $\phi_{\rm gauge}-\varepsilon_{n_b}\le\phi_{\rm cathode}$\\
     \bottomrule
     \end{tabular*}
    \end{threeparttable}
